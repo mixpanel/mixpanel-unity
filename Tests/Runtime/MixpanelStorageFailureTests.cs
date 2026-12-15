@@ -205,6 +205,30 @@ namespace mixpanel
             yield return null;
         }
 
+        // 7 — Reset() (and so OptOutTracking()) resets the queue counters once the queue is
+        // empty. On a full WebGL store those writes throw too, and if the start index can't be
+        // reset the ID must not be either, or new events land below it and are never sent.
+        [UnityTest]
+        public IEnumerator Reset_WhenQueueCounterWritesFail_DoesNotThrowOrStrandNewEvents()
+        {
+            Mixpanel.Track("First");
+            Mixpanel.Track("Second");
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, 1);
+            Assert.AreEqual(1, MixpanelStorage.EventStartIndex(), "start index moved past the sent event");
+
+            _prefs.Fault = (operation, key) => operation == "SetInt" && key.EndsWith("StartIndex");
+            Assert.DoesNotThrow(() => Mixpanel.Reset());
+            Assert.DoesNotThrow(() => Mixpanel.Clear());
+            Assert.DoesNotThrow(() => Mixpanel.OptOutTracking());
+
+            _prefs.Fault = (operation, key) => false;
+            Mixpanel.OptInTracking();
+            Mixpanel.Track("AfterReset");
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            StringAssert.Contains("AfterReset", batch.Payload, "new event is still picked up by the flush");
+            yield return null;
+        }
+
         /// <summary>
         /// MixpanelStorage caches identity and properties in static fields. Clear them so each
         /// test reads its own IPreferences, and nothing written here reaches real PlayerPrefs.

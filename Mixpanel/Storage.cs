@@ -379,13 +379,14 @@ namespace mixpanel
                 // For performance reasons, reset the tracking data ID to 0 if all data stored in PlayerPrefs has been deleted.
                 // Otherwise, there can be a large number of string concatenation and PreferencesSource.Haskey calls (in extreme cases, 100K+).
                 // See https://github.com/mixpanel/mixpanel-unity/pull/152 for context
-                string idKey = TrackingIdKey(flushType);
-                PreferencesSource.SetInt(idKey, 0);
-                PreferencesSource.SetInt(startIndexKey, 0);
+                // Reset() and Clear() reach here from game code, so these writes must not throw
+                // when storage is full (SDK-347). Start index first: if only the ID reset then
+                // failed, the queue is still scanned from 0 and nothing is skipped.
+                if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
                 // There are unsent batches, store the index of where to resume searching for next time.
-                PreferencesSource.SetInt(startIndexKey, newStartIndex);
+                TrySetInt(startIndexKey, newStartIndex);
             }
         }
 
