@@ -124,11 +124,12 @@ namespace mixpanel
             try
             {
                 PreferencesSource.SetString(key, value);
+                _writeFailureLogged = false;
                 return true;
             }
             catch (Exception e)
             {
-                Debug.LogWarning("[Mixpanel] Couldn't save " + key + ": " + e);
+                LogWriteFailure("save", key, e);
                 return false;
             }
         }
@@ -138,13 +139,45 @@ namespace mixpanel
             try
             {
                 PreferencesSource.SetInt(key, value);
+                _writeFailureLogged = false;
                 return true;
             }
             catch (Exception e)
             {
-                Debug.LogWarning("[Mixpanel] Couldn't save " + key + ": " + e);
+                LogWriteFailure("save", key, e);
                 return false;
             }
+        }
+
+        private static bool TryDeleteKey(string key)
+        {
+            try
+            {
+                PreferencesSource.DeleteKey(key);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LogWriteFailure("remove", key, e);
+                return false;
+            }
+        }
+
+        // True once a failed write has been logged as a warning. While storage stays full every
+        // Track() fails, so later failures only go to the ShowDebug log until a write succeeds.
+        private static bool _writeFailureLogged;
+
+        private static void LogWriteFailure(string action, string key, Exception e)
+        {
+            string message = "Couldn't " + action + " " + key + ": " + e.Message;
+            if (_writeFailureLogged)
+            {
+                Mixpanel.Log(message);
+                return;
+            }
+            _writeFailureLogged = true;
+            Debug.LogWarning("[Mixpanel] " + message
+                + " (further storage failures are only logged with ShowDebug on, until a write succeeds)");
         }
 
         #endregion
@@ -156,8 +189,8 @@ namespace mixpanel
         internal static bool HasMigratedFrom1To2
         {
             get => Convert.ToBoolean(PreferencesSource.GetInt(HasMigratedFrom1To2Name, 0));
-            // If this write fails the migration simply runs again on the next init; the v1 files
-            // are already deleted by then, so that is a no-op.
+            // If this write fails the migration runs again on the next init. That only re-reads
+            // v1 files still on disk, and they are deleted after the first run (best-effort).
             set => TrySetInt(HasMigratedFrom1To2Name, Convert.ToInt32(value));
         }
 
@@ -172,7 +205,17 @@ namespace mixpanel
         // True when the last write of _distinctId failed, so storage still holds an older value.
         // Memory is then the source of truth for this session; otherwise Reset() (which sets "")
         // would fall back to the old stored ID instead of generating a new one.
+        // SaveUnsavedValues() retries the write.
         private static bool _distinctIdUnsaved;
+
+        // Reset() sets "": delete the key instead of writing it. Deleting frees space, so it
+        // works on a full store, and a missing key loads the same as "" (a new ID is generated).
+        private static bool SaveDistinctId()
+        {
+            return string.IsNullOrEmpty(_distinctId)
+                ? TryDeleteKey(DistinctIdName)
+                : TrySetString(DistinctIdName, _distinctId);
+        }
 
         public static string DistinctId
         {
@@ -191,7 +234,7 @@ namespace mixpanel
             set
             {
                 _distinctId = value;
-                _distinctIdUnsaved = !TrySetString(DistinctIdName, _distinctId);
+                _distinctIdUnsaved = !SaveDistinctId();
             }
         }
 
@@ -272,14 +315,7 @@ namespace mixpanel
             // slot: if the payload was stored but the ID did not advance, the next enqueue would
             // reuse this key and silently overwrite it. If even the delete fails we are no worse
             // off than before SDK-347: the slot is past the ID, so flushes skip it until then.
-            try
-            {
-                PreferencesSource.DeleteKey(trackingKey);
-            }
-            catch (Exception e)
-            {
-                Debug.LogWarning("[Mixpanel] Couldn't remove " + trackingKey + ": " + e);
-            }
+            TryDeleteKey(trackingKey);
         }
 
         internal static int EventAutoIncrementingID()
@@ -408,12 +444,25 @@ namespace mixpanel
             if (newStartIndex > maxIndex) {
                 // Reset the ids when the queue drains so future flushes do not
                 // keep scanning sparse, ever-growing PlayerPrefs keys.
-                PreferencesSource.SetInt(TrackingIdKey(flushType), 0);
-                PreferencesSource.SetInt(startIndexKey, 0);
+                // Start index first, as in the other overload: if it can't be reset, keep the
+                // ID too, or new events would land below the start index and never be sent.
+                if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
-                PreferencesSource.SetInt(startIndexKey, newStartIndex);
+                TrySetInt(startIndexKey, newStartIndex);
             }
+
+            SaveUnsavedValues();
+        }
+
+        /// <summary>
+        /// Saves the identity and opt-out values whose last write failed (full storage), so they
+        /// are not lost on the next launch. Called after a flush deletes a sent batch, which frees space.
+        /// </summary>
+        internal static void SaveUnsavedValues()
+        {
+            if (_distinctIdUnsaved) _distinctIdUnsaved = !SaveDistinctId();
+            if (_isTrackingUnsaved) _isTrackingUnsaved = !TrySetInt(IsTrackingName, _isTracking ? 1 : 0);
         }
 
         internal static void DeleteAllTrackingData(FlushType flushType)
@@ -480,7 +529,10 @@ namespace mixpanel
         {
             Value properties = OnceProperties;
             properties.OnRecycle();
-            OnceProperties = properties;
+            // Delete rather than write the empty value: it frees space on a full store, and a
+            // missing key loads as empty, so a failed write can't bring the old values back.
+            _onceProperties = properties;
+            TryDeleteKey(OncePropertiesName);
         }
 
         #endregion
@@ -514,7 +566,10 @@ namespace mixpanel
         {
             Value properties = SuperProperties;
             properties.OnRecycle();
-            SuperProperties = properties;
+            // Delete rather than write the empty value: it frees space on a full store, and a
+            // missing key loads as empty, so a failed write can't bring the old values back.
+            _superProperties = properties;
+            TryDeleteKey(SuperPropertiesName);
         }
 
         #endregion
@@ -548,7 +603,10 @@ namespace mixpanel
         {
             Value properties = TimedEvents;
             properties.OnRecycle();
-            TimedEvents = properties;
+            // Delete rather than write the empty value: it frees space on a full store, and a
+            // missing key loads as empty, so a failed write can't bring the old values back.
+            _timedEvents = properties;
+            TryDeleteKey(TimedEventsName);
         }
 
         #endregion

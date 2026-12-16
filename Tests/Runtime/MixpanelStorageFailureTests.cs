@@ -229,6 +229,124 @@ namespace mixpanel
             yield return null;
         }
 
+        // 8 — after Reset() on a full store, a restart must not load the previous user back.
+        // ForgetCachedStorage() stands in for the restart: values are read from storage again.
+        [UnityTest]
+        public IEnumerator Reset_WhenWritesFail_OldUserDoesNotComeBackAfterRestart()
+        {
+            Mixpanel.Identify("user-a");
+            Mixpanel.Register("plan", "pro");
+            Mixpanel.RegisterOnce("first_seen", "today");
+
+            _prefs.Fault = (operation, key) => operation == "SetString" || operation == "SetInt";
+            Assert.DoesNotThrow(() => Mixpanel.Reset());
+            ForgetCachedStorage();
+
+            Assert.AreNotEqual("user-a", Mixpanel.DistinctId);
+            Assert.IsFalse(MixpanelStorage.SuperProperties.ContainsKey("plan"));
+            Assert.IsFalse(MixpanelStorage.OnceProperties.ContainsKey("first_seen"));
+            yield return null;
+        }
+
+        // 9 — a failed opt-out write is saved once a flush frees space, so it survives a restart.
+        [UnityTest]
+        public IEnumerator OptOut_WhenWriteFails_IsSavedAfterAFlushAndSurvivesRestart()
+        {
+            MixpanelStorage.IsTracking = true;
+            _prefs.Fault = (operation, key) => operation == "SetInt" && key == IsTrackingKey;
+            Assert.DoesNotThrow(() => Mixpanel.OptOutTracking());
+            Assert.AreEqual(1, _prefs.GetInt(IsTrackingKey), "the write really failed");
+
+            _prefs.Fault = (operation, key) => false;
+            FlushOneQueuedEvent();
+            ForgetCachedStorage();
+
+            Assert.AreEqual(0, _prefs.GetInt(IsTrackingKey));
+            Assert.IsFalse(MixpanelStorage.IsTracking);
+            yield return null;
+        }
+
+        // 10 — a failed Identify() write is saved once a flush frees space.
+        [UnityTest]
+        public IEnumerator Identify_WhenWriteFails_IsSavedAfterAFlushAndSurvivesRestart()
+        {
+            Mixpanel.Identify("user-a");
+            _prefs.Fault = (operation, key) => operation == "SetString" && key == DistinctIdKey;
+            Assert.DoesNotThrow(() => Mixpanel.Identify("user-b"));
+            Assert.AreEqual("user-a", _prefs.GetString(DistinctIdKey), "the write really failed");
+
+            _prefs.Fault = (operation, key) => false;
+            FlushOneQueuedEvent();
+            ForgetCachedStorage();
+
+            Assert.AreEqual("user-b", Mixpanel.DistinctId);
+            yield return null;
+        }
+
+        // 11 — when a flush drains the queue it resets the counters; if the start index can't be
+        // reset the ID must not be either, or new events land below it and are never sent.
+        [UnityTest]
+        public IEnumerator FlushDelete_WhenStartIndexResetFails_DoesNotStrandNewEvents()
+        {
+            Mixpanel.Track("First");
+            Mixpanel.Track("Second");
+            var first = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 1);
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, first);
+            Assert.AreEqual(1, MixpanelStorage.EventStartIndex());
+            var second = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 1);
+
+            _prefs.Fault = (operation, key) => operation == "SetInt" && key.EndsWith("StartIndex");
+            Assert.DoesNotThrow(() => MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, second));
+
+            _prefs.Fault = (operation, key) => false;
+            Mixpanel.Track("AfterDrain");
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            StringAssert.Contains("AfterDrain", batch.Payload, "new event is still picked up by the flush");
+            yield return null;
+        }
+
+        // 12 — while storage is full every Track() fails; only the first failure is a warning.
+        [UnityTest]
+        public IEnumerator Track_WhenWritesKeepFailing_LogsOneWarningUntilAWriteSucceeds()
+        {
+            int warnings = 0;
+            Application.LogCallback count = (message, stack, type) =>
+            {
+                if (type == LogType.Warning && message.Contains("Couldn't save")) warnings++;
+            };
+            Application.logMessageReceived += count;
+            try
+            {
+                _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
+                for (int i = 0; i < 5; i++) Mixpanel.Track("Dropped");
+                Assert.AreEqual(1, warnings);
+
+                _prefs.Fault = (operation, key) => false;
+                Mixpanel.Track("Kept");
+                _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
+                Mixpanel.Track("DroppedAgain");
+                Assert.AreEqual(2, warnings, "warns again after storage worked in between");
+            }
+            finally
+            {
+                Application.logMessageReceived -= count;
+            }
+            yield return null;
+        }
+
+        /// <summary>
+        /// Queues one event and deletes the queued batch as a successful flush would, which frees space.
+        /// </summary>
+        private static void FlushOneQueuedEvent()
+        {
+            Value data = new Value();
+            data["event"] = "Sent";
+            MixpanelStorage.EnqueueTrackingData(data, MixpanelStorage.FlushType.EVENTS);
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Assert.Greater(batch.Count, 0);
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
+        }
+
         /// <summary>
         /// MixpanelStorage caches identity and properties in static fields. Clear them so each
         /// test reads its own IPreferences, and nothing written here reaches real PlayerPrefs.
@@ -237,7 +355,7 @@ namespace mixpanel
         {
             foreach (string name in new[] { "_distinctId", "_superProperties", "_onceProperties", "_timedEvents" })
                 StorageField(name).SetValue(null, null);
-            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved" })
+            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved", "_writeFailureLogged" })
                 StorageField(name).SetValue(null, false);
         }
 
