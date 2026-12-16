@@ -457,7 +457,8 @@ namespace mixpanel
 
         /// <summary>
         /// Saves the identity and opt-out values whose last write failed (full storage), so they
-        /// are not lost on the next launch. Called after a flush deletes a sent batch, which frees space.
+        /// are not lost on the next launch. Called at the start of every flush, and after a flush
+        /// deletes a sent batch, which frees space.
         /// </summary>
         internal static void SaveUnsavedValues()
         {

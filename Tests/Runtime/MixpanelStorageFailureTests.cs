@@ -248,7 +248,8 @@ namespace mixpanel
             yield return null;
         }
 
-        // 9 — a failed opt-out write is saved once a flush frees space, so it survives a restart.
+        // 9 — a failed opt-out write is saved on the next flush (the queues are empty after opt-out),
+        // so it survives a restart.
         [UnityTest]
         public IEnumerator OptOut_WhenWriteFails_IsSavedAfterAFlushAndSurvivesRestart()
         {
@@ -258,7 +259,7 @@ namespace mixpanel
             Assert.AreEqual(1, _prefs.GetInt(IsTrackingKey), "the write really failed");
 
             _prefs.Fault = (operation, key) => false;
-            FlushOneQueuedEvent();
+            Mixpanel.Flush(); // every flush retries the failed save, even with nothing queued
             ForgetCachedStorage();
 
             Assert.AreEqual(0, _prefs.GetInt(IsTrackingKey));
@@ -266,7 +267,7 @@ namespace mixpanel
             yield return null;
         }
 
-        // 10 — a failed Identify() write is saved once a flush frees space.
+        // 10 — a failed Identify() write is saved on the next flush.
         [UnityTest]
         public IEnumerator Identify_WhenWriteFails_IsSavedAfterAFlushAndSurvivesRestart()
         {
@@ -276,7 +277,7 @@ namespace mixpanel
             Assert.AreEqual("user-a", _prefs.GetString(DistinctIdKey), "the write really failed");
 
             _prefs.Fault = (operation, key) => false;
-            FlushOneQueuedEvent();
+            Mixpanel.Flush(); // every flush retries the failed save, even with nothing queued
             ForgetCachedStorage();
 
             Assert.AreEqual("user-b", Mixpanel.DistinctId);
@@ -332,19 +333,6 @@ namespace mixpanel
                 Application.logMessageReceived -= count;
             }
             yield return null;
-        }
-
-        /// <summary>
-        /// Queues one event and deletes the queued batch as a successful flush would, which frees space.
-        /// </summary>
-        private static void FlushOneQueuedEvent()
-        {
-            Value data = new Value();
-            data["event"] = "Sent";
-            MixpanelStorage.EnqueueTrackingData(data, MixpanelStorage.FlushType.EVENTS);
-            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
-            Assert.Greater(batch.Count, 0);
-            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
         }
 
         /// <summary>
