@@ -25,6 +25,7 @@ namespace mixpanel
         private string _savedTrackUrl;
         private string _savedEngageUrl;
         private int _savedMaxQueueSize;
+        private int _savedMaxQueueBytes;
 
         [UnitySetUp]
         public IEnumerator SetUp()
@@ -49,6 +50,8 @@ namespace mixpanel
 
             _savedMaxQueueSize = Config.MaxQueueSize;
             Config.MaxQueueSize = 0;
+            _savedMaxQueueBytes = Config.MaxQueueBytes;
+            Config.MaxQueueBytes = 0;
 
             _controller = SdkInternals.CreateControllerWithoutFlushLoop();
             yield return null; // let Start() run
@@ -66,6 +69,7 @@ namespace mixpanel
             SdkInternals.TrackUrl = _savedTrackUrl;
             SdkInternals.EngageUrl = _savedEngageUrl;
             Config.MaxQueueSize = _savedMaxQueueSize;
+            Config.MaxQueueBytes = _savedMaxQueueBytes;
             MixpanelStorage.SetPreferencesSource(new PlayerPreferences());
             ForgetCachedStorage(); // so this test's identity and properties don't leak into real PlayerPrefs
         }
@@ -397,6 +401,15 @@ namespace mixpanel
                 settings.MaxQueueSize = 250;
                 settings.ApplyToConfig();
                 Assert.AreEqual(250, Config.MaxQueueSize);
+
+                Assert.AreEqual(-1, settings.MaxQueueSizeKB);
+                Assert.AreEqual(Config.DefaultMaxQueueBytes, Config.MaxQueueBytes);
+                settings.MaxQueueSizeKB = 100;
+                settings.ApplyToConfig();
+                Assert.AreEqual(100 * 1024, Config.MaxQueueBytes);
+                settings.MaxQueueSizeKB = 0;
+                settings.ApplyToConfig();
+                Assert.AreEqual(0, Config.MaxQueueBytes);
             }
             finally
             {
@@ -407,6 +420,52 @@ namespace mixpanel
                 Config.ManualInitialization = manualInit;
                 Config.FlushInterval = flushInterval;
             }
+            yield return null;
+        }
+
+        // 16 — the size budget covers both queues together: large events fill it before the item
+        // cap, new events and people updates are then dropped, and a flush frees the space again.
+        [UnityTest]
+        public IEnumerator QueueBytes_WhenBudgetIsReached_DropsNewItemsUntilAFlushFreesSpace()
+        {
+            Config.MaxQueueBytes = 8 * 1024;
+            string big = new string('x', 1500);
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] The event queue is full \(8 KB\)"));
+            for (int i = 0; i < 20; i++) Mixpanel.Track("Big" + i, "blob", big);
+
+            var events = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Assert.Greater(events.Count, 0);
+            Assert.Less(events.Count, 20, "the budget stopped the queue before all 20 were stored");
+            int stored = MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS);
+            Assert.LessOrEqual(stored, 8 * 1024);
+            Assert.Greater(stored + stored / events.Count, 8 * 1024, "one more event would not have fit");
+
+            Mixpanel.People.Set("blob", new string('y', 3000)); // bigger than the space left
+            Assert.AreEqual(0, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.PEOPLE, 50).Count,
+                "the budget is shared, so the people update is dropped too");
+
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, events);
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), "counter back to 0 once drained");
+            Mixpanel.Track("AfterFlush", "blob", big);
+            StringAssert.Contains("AfterFlush",
+                MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Payload);
+            yield return null;
+        }
+
+        // 17 — Reset() empties the queues, so the size counter goes back to 0 too.
+        [UnityTest]
+        public IEnumerator QueueBytes_ResetClearsTheCounter()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Mixpanel.People.Set("plan", "pro");
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), 0);
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.PEOPLE), 0);
+
+            Mixpanel.Reset();
+
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.PEOPLE));
             yield return null;
         }
 
