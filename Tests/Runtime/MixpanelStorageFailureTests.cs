@@ -24,6 +24,7 @@ namespace mixpanel
         private MonoBehaviour _controller;
         private string _savedTrackUrl;
         private string _savedEngageUrl;
+        private int _savedMaxQueueSize;
 
         [UnitySetUp]
         public IEnumerator SetUp()
@@ -46,6 +47,9 @@ namespace mixpanel
             SdkInternals.TrackUrl = "http://127.0.0.1:9/track/?ip=1";
             SdkInternals.EngageUrl = "http://127.0.0.1:9/engage/?ip=1";
 
+            _savedMaxQueueSize = Config.MaxQueueSize;
+            Config.MaxQueueSize = 0;
+
             _controller = SdkInternals.CreateControllerWithoutFlushLoop();
             yield return null; // let Start() run
         }
@@ -61,6 +65,7 @@ namespace mixpanel
             }
             SdkInternals.TrackUrl = _savedTrackUrl;
             SdkInternals.EngageUrl = _savedEngageUrl;
+            Config.MaxQueueSize = _savedMaxQueueSize;
             MixpanelStorage.SetPreferencesSource(new PlayerPreferences());
             ForgetCachedStorage(); // so this test's identity and properties don't leak into real PlayerPrefs
         }
@@ -334,6 +339,77 @@ namespace mixpanel
             yield return null;
         }
 
+        // 13 — a full queue refuses new items and keeps the ones already queued (as Android does).
+        [UnityTest]
+        public IEnumerator Track_WhenQueueIsFull_DropsNewEventsAndKeepsQueuedOnes()
+        {
+            Config.MaxQueueSize = 3;
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] The event queue is full \(3 items\)"));
+            for (int i = 0; i < 5; i++) Mixpanel.Track("E" + i);
+
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Assert.AreEqual(3, batch.Count);
+            StringAssert.Contains("\"E0\"", batch.Payload);
+            StringAssert.Contains("\"E2\"", batch.Payload);
+            StringAssert.DoesNotContain("\"E3\"", batch.Payload);
+
+            // Once a flush delivers the queued items there is room again.
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
+            Mixpanel.Track("AfterFlush");
+            StringAssert.Contains("AfterFlush",
+                MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Payload);
+            yield return null;
+        }
+
+        // 14 — the event and people queues are capped separately; 0 means no limit.
+        [UnityTest]
+        public IEnumerator QueueCap_AppliesPerQueueAndZeroMeansNoLimit()
+        {
+            Config.MaxQueueSize = 2;
+            for (int i = 0; i < 3; i++) Mixpanel.Track("E" + i);
+            Mixpanel.People.Set("plan", "pro");
+            Assert.AreEqual(2, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Count);
+            Assert.AreEqual(1, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.PEOPLE, 50).Count);
+
+            Config.MaxQueueSize = 0;
+            for (int i = 0; i < 5; i++) Mixpanel.Track("More" + i);
+            Assert.AreEqual(7, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Count);
+            yield return null;
+        }
+
+        // 15 — MaxQueueSize -1 (the default in the settings asset) uses the platform default.
+        [UnityTest]
+        public IEnumerator Settings_MaxQueueSize_MinusOneUsesPlatformDefault()
+        {
+            MixpanelSettings settings = ScriptableObject.CreateInstance<MixpanelSettings>();
+            // ApplyToConfig() sets every Config value; put the others back afterwards.
+            string trackUrl = Config.TrackUrl, engageUrl = Config.EngageUrl;
+            bool showDebug = Config.ShowDebug, manualInit = Config.ManualInitialization;
+            float flushInterval = Config.FlushInterval;
+            try
+            {
+                Assert.AreEqual(-1, settings.MaxQueueSize);
+                settings.ApplyToConfig();
+                Assert.AreEqual(Config.DefaultMaxQueueSize, Config.MaxQueueSize);
+                settings.MaxQueueSize = 0;
+                settings.ApplyToConfig();
+                Assert.AreEqual(0, Config.MaxQueueSize);
+                settings.MaxQueueSize = 250;
+                settings.ApplyToConfig();
+                Assert.AreEqual(250, Config.MaxQueueSize);
+            }
+            finally
+            {
+                Object.DestroyImmediate(settings);
+                Config.TrackUrl = trackUrl;
+                Config.EngageUrl = engageUrl;
+                Config.ShowDebug = showDebug;
+                Config.ManualInitialization = manualInit;
+                Config.FlushInterval = flushInterval;
+            }
+            yield return null;
+        }
+
         /// <summary>
         /// MixpanelStorage caches identity and properties in static fields. Clear them so each
         /// test reads its own IPreferences, and nothing written here reaches real PlayerPrefs.
@@ -342,7 +418,7 @@ namespace mixpanel
         {
             foreach (string name in new[] { "_distinctId", "_superProperties", "_onceProperties", "_timedEvents" })
                 StorageField(name).SetValue(null, null);
-            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved", "_writeFailureLogged" })
+            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved", "_writeFailureLogged", "_queueFullLogged" })
                 StorageField(name).SetValue(null, false);
         }
 

@@ -291,13 +291,42 @@ namespace mixpanel
             return newStartIndex;
         }
 
+        // True once a full queue has been logged as a warning; reset when an item is queued again.
+        private static bool _queueFullLogged;
+
+        // Queued items, counted as the slots between the start index and the next ID. Slots left
+        // empty (a corrupt payload that was removed) are counted too, so this is an upper bound.
+        private static int QueuedCount(FlushType flushType)
+        {
+            return NextTrackingId(flushType) - CurrentStartIndex(flushType);
+        }
+
         internal static void EnqueueTrackingData(Value data, FlushType flushType)
         {
+            if (Config.MaxQueueSize > 0 && QueuedCount(flushType) >= Config.MaxQueueSize)
+            {
+                // As Android does when its database is over the limit, refuse the new item and keep
+                // what is already queued. This leaves room in PlayerPrefs for the game's own data.
+                string message = "The " + (flushType == FlushType.EVENTS ? "event" : "people") + " queue is full ("
+                    + Config.MaxQueueSize + " items), so this item was dropped. Change MaxQueueSize in the Mixpanel settings to raise the limit.";
+                if (_queueFullLogged) Mixpanel.Log(message);
+                else
+                {
+                    _queueFullLogged = true;
+                    Debug.LogWarning("[Mixpanel] " + message);
+                }
+                return;
+            }
+
             int trackingDataId = NextTrackingId(flushType);
             String trackingKey = TrackingKey(flushType, trackingDataId);
             data["id"] = trackingKey;
             string payload = SerializeStored(data);
-            if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType)) return;
+            if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType))
+            {
+                _queueFullLogged = false;
+                return;
+            }
 
             // A write failed: drop the item and clear its slot so the next enqueue starts clean.
             TryDeleteKey(trackingKey);
