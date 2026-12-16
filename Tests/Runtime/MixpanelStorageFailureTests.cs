@@ -469,6 +469,38 @@ namespace mixpanel
             yield return null;
         }
 
+        [UnityTest]
+        public IEnumerator QueueBytes_CounterIsClearedWhenTheQueueDrainsWithoutALimit()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), 0);
+
+            // A later release turns the limit off, then the queue drains. If the limit comes back,
+            // an old counter must not make the empty queue look full.
+            Config.MaxQueueBytes = 0;
+            Mixpanel.Reset();
+
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator QueueBytes_UnreadableItemIsStillDeleted()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Assert.IsNotEmpty(_prefs.StoredPayloads);
+
+            // A custom IPreferences that can't read a damaged item must not block its removal.
+            _prefs.Fault = (operation, key) => operation == "GetString" && FaultyPreferences.IsTrackingKey(key);
+            Assert.DoesNotThrow(() => Mixpanel.Reset());
+            _prefs.Fault = (operation, key) => false;
+
+            Assert.IsEmpty(_prefs.StoredPayloads);
+            yield return null;
+        }
+
         /// <summary>
         /// MixpanelStorage caches identity and properties in static fields. Clear them so each
         /// test reads its own IPreferences, and nothing written here reaches real PlayerPrefs.

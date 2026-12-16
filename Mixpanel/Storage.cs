@@ -324,17 +324,24 @@ namespace mixpanel
             TrySetInt(QueuedBytesKey(flushType), Math.Max(0, QueuedBytes(flushType) + delta));
         }
 
+        // Cleared even while there is no limit, so a counter left from a release that had one
+        // can't make an empty queue look full if the limit is turned on again.
         private static void ResetQueuedBytes(FlushType flushType)
         {
-            if (Config.MaxQueueBytes > 0) TrySetInt(QueuedBytesKey(flushType), 0);
+            TryDeleteKey(QueuedBytesKey(flushType));
         }
 
         // Deletes a queued item and takes its size off the counter.
         private static void DeleteQueuedItem(FlushType flushType, string trackingKey)
         {
-            int size = Config.MaxQueueBytes > 0
-                ? trackingKey.Length + PreferencesSource.GetString(trackingKey).Length
-                : 0;
+            int size = 0;
+            if (Config.MaxQueueBytes > 0)
+            {
+                // A damaged item may not be readable; delete it anyway. The counter is corrected
+                // when the queue drains.
+                try { size = trackingKey.Length + PreferencesSource.GetString(trackingKey).Length; }
+                catch (Exception) { }
+            }
             PreferencesSource.DeleteKey(trackingKey);
             if (size > 0) AddQueuedBytes(flushType, -size);
         }
