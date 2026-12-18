@@ -331,6 +331,13 @@ namespace mixpanel
             TryDeleteKey(QueuedBytesKey(flushType));
         }
 
+        // The WebGL quota counts strings as UTF-8, so count bytes, not chars: non-ASCII text (CJK,
+        // emoji) takes 2-4 bytes per char. Keys are ASCII.
+        private static int QueuedItemSize(string trackingKey, string payload)
+        {
+            return trackingKey.Length + Encoding.UTF8.GetByteCount(payload);
+        }
+
         // Deletes a queued item and takes its size off the counter.
         private static void DeleteQueuedItem(FlushType flushType, string trackingKey)
         {
@@ -339,7 +346,7 @@ namespace mixpanel
             {
                 // A damaged item may not be readable; delete it anyway. The counter is corrected
                 // when the queue drains.
-                try { size = trackingKey.Length + PreferencesSource.GetString(trackingKey).Length; }
+                try { size = QueuedItemSize(trackingKey, PreferencesSource.GetString(trackingKey)); }
                 catch (Exception) { }
             }
             PreferencesSource.DeleteKey(trackingKey);
@@ -372,7 +379,7 @@ namespace mixpanel
             String trackingKey = TrackingKey(flushType, trackingDataId);
             data["id"] = trackingKey;
             string payload = SerializeStored(data);
-            int size = trackingKey.Length + payload.Length;
+            int size = QueuedItemSize(trackingKey, payload);
             if (Config.MaxQueueBytes > 0
                 && QueuedBytes(FlushType.EVENTS) + QueuedBytes(FlushType.PEOPLE) + size > Config.MaxQueueBytes)
             {

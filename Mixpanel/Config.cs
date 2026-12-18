@@ -21,7 +21,7 @@ namespace mixpanel
 #endif
         internal static int MaxQueueSize = DefaultMaxQueueSize;
 
-        // Max total size, in characters, of both queues together; 0 means no limit. The item cap
+        // Max total size, in UTF-8 bytes, of both queues together; 0 means no limit. The item cap
         // alone doesn't leave room for the game when events carry large properties.
 #if UNITY_WEBGL
         internal const int DefaultMaxQueueBytes = 256 * 1024;

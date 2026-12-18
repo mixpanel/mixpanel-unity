@@ -452,6 +452,28 @@ namespace mixpanel
             yield return null;
         }
 
+        // The WebGL quota counts UTF-8 bytes, so non-ASCII text (here CJK, 3 bytes per char) must
+        // count as bytes, not chars, or the budget lets the queue grow ~3x past it.
+        [UnityTest]
+        public IEnumerator QueueBytes_CountsUtf8BytesForNonAsciiText()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("Item Viewed", "item_name", new string('漢', 1000));
+
+            string payload = _prefs.StoredPayloads.Single(p => p.Contains("Item Viewed"));
+            int expected = "Event0".Length + System.Text.Encoding.UTF8.GetByteCount(payload);
+            Assert.AreEqual(expected, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            Assert.Greater(expected, payload.Length + 1900, "counted as bytes, not chars");
+
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Mixpanel.Track("Second");
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
+            string second = _prefs.StoredPayloads.Single(p => p.Contains("Second"));
+            Assert.AreEqual("Event1".Length + System.Text.Encoding.UTF8.GetByteCount(second),
+                MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), "the deleted item's bytes come off the counter");
+            yield return null;
+        }
+
         // 17 — Reset() empties the queues, so the size counter goes back to 0 too.
         [UnityTest]
         public IEnumerator QueueBytes_ResetClearsTheCounter()
