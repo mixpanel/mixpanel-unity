@@ -27,6 +27,10 @@ namespace mixpanel
         public float FlushInterval = 60f;
         [Tooltip("If true, the library will use the IP address of the client for geolocation. If false, the library will use the IP address of the Mixpanel server for geolocation.")]
         public bool UseIpAddressForGeolocation = true;
+        [Tooltip("Max events, and max people updates, kept in the queue while they can't be sent. Once the queue is full, new ones are dropped. -1 uses the platform default (500 on WebGL, where PlayerPrefs is limited to ~1 MB; no limit elsewhere). 0 means no limit.")]
+        public int MaxQueueSize = -1;
+        [Tooltip("Max total size, in KB, of queued events and people updates together. Once reached, new ones are dropped. -1 uses the platform default (256 KB on WebGL, no limit elsewhere). 0 means no limit.")]
+        public int MaxQueueSizeKB = -1;
 
         internal string Token {
             get {
@@ -47,6 +51,8 @@ namespace mixpanel
             Config.ShowDebug = ShowDebug;
             Config.ManualInitialization = ManualInitialization;
             Config.FlushInterval = FlushInterval;
+            Config.MaxQueueSize = MaxQueueSize < 0 ? Config.DefaultMaxQueueSize : MaxQueueSize;
+            Config.MaxQueueBytes = MaxQueueSizeKB < 0 ? Config.DefaultMaxQueueBytes : MaxQueueSizeKB * 1024;
         }
 
         #region static

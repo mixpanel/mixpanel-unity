@@ -291,13 +291,108 @@ namespace mixpanel
             return newStartIndex;
         }
 
+        // True once a full queue has been logged as a warning; reset when an item is queued again.
+        private static bool _queueFullLogged;
+
+        // Queued items, counted as the slots between the start index and the next ID. Slots left
+        // empty (a corrupt payload that was removed) are counted too, so this is an upper bound.
+        private static int QueuedCount(FlushType flushType)
+        {
+            return NextTrackingId(flushType) - CurrentStartIndex(flushType);
+        }
+
+        // Size of both queues together, kept in a counter per queue so Track() doesn't have to read
+        // every queued item. Only kept while MaxQueueBytes is set. The counter is reset to 0
+        // whenever its queue drains, which also corrects any drift (items queued before an upgrade,
+        // or a counter write that failed on a full store).
+        private const string EventQueuedBytesName = "EventQueuedBytes";
+        private const string PeopleQueuedBytesName = "PeopleQueuedBytes";
+
+        private static string QueuedBytesKey(FlushType flushType)
+        {
+            return (flushType == FlushType.EVENTS) ? EventQueuedBytesName : PeopleQueuedBytesName;
+        }
+
+        internal static int QueuedBytes(FlushType flushType)
+        {
+            return PreferencesSource.GetInt(QueuedBytesKey(flushType), 0);
+        }
+
+        private static void AddQueuedBytes(FlushType flushType, int delta)
+        {
+            if (Config.MaxQueueBytes <= 0) return;
+            TrySetInt(QueuedBytesKey(flushType), Math.Max(0, QueuedBytes(flushType) + delta));
+        }
+
+        // Cleared even while there is no limit, so a counter left from a release that had one
+        // can't make an empty queue look full if the limit is turned on again.
+        private static void ResetQueuedBytes(FlushType flushType)
+        {
+            TryDeleteKey(QueuedBytesKey(flushType));
+        }
+
+        // The WebGL quota counts strings as UTF-8, so count bytes, not chars: non-ASCII text (CJK,
+        // emoji) takes 2-4 bytes per char. Keys are ASCII.
+        private static int QueuedItemSize(string trackingKey, string payload)
+        {
+            return trackingKey.Length + Encoding.UTF8.GetByteCount(payload);
+        }
+
+        // Deletes a queued item and takes its size off the counter.
+        private static void DeleteQueuedItem(FlushType flushType, string trackingKey)
+        {
+            int size = 0;
+            if (Config.MaxQueueBytes > 0)
+            {
+                // A damaged item may not be readable; delete it anyway. The counter is corrected
+                // when the queue drains.
+                try { size = QueuedItemSize(trackingKey, PreferencesSource.GetString(trackingKey)); }
+                catch (Exception) { }
+            }
+            PreferencesSource.DeleteKey(trackingKey);
+            if (size > 0) AddQueuedBytes(flushType, -size);
+        }
+
+        private static void LogQueueFull(FlushType flushType, string limit, string setting)
+        {
+            string message = "The " + (flushType == FlushType.EVENTS ? "event" : "people") + " queue is full ("
+                + limit + "), so this item was dropped. Change " + setting + " in the Mixpanel settings to raise the limit.";
+            if (_queueFullLogged) Mixpanel.Log(message);
+            else
+            {
+                _queueFullLogged = true;
+                Debug.LogWarning("[Mixpanel] " + message);
+            }
+        }
+
         internal static void EnqueueTrackingData(Value data, FlushType flushType)
         {
+            // As Android does when its database is over the limit, a full queue refuses the new item
+            // and keeps what is already queued. This leaves room in PlayerPrefs for the game's own data.
+            if (Config.MaxQueueSize > 0 && QueuedCount(flushType) >= Config.MaxQueueSize)
+            {
+                LogQueueFull(flushType, Config.MaxQueueSize + " items", "MaxQueueSize");
+                return;
+            }
+
             int trackingDataId = NextTrackingId(flushType);
             String trackingKey = TrackingKey(flushType, trackingDataId);
             data["id"] = trackingKey;
             string payload = SerializeStored(data);
-            if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType)) return;
+            int size = QueuedItemSize(trackingKey, payload);
+            if (Config.MaxQueueBytes > 0
+                && QueuedBytes(FlushType.EVENTS) + QueuedBytes(FlushType.PEOPLE) + size > Config.MaxQueueBytes)
+            {
+                LogQueueFull(flushType, Config.MaxQueueBytes / 1024 + " KB", "MaxQueueSizeKB");
+                return;
+            }
+
+            if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType))
+            {
+                AddQueuedBytes(flushType, size);
+                _queueFullLogged = false;
+                return;
+            }
 
             // A write failed: drop the item and clear its slot so the next enqueue starts clean.
             TryDeleteKey(trackingKey);
@@ -354,7 +449,7 @@ namespace mixpanel
                     }
                     catch (Exception e) {
                         Mixpanel.LogError($"There was an error processing stored tracking payload '{trackingKey}': " + e);
-                        PreferencesSource.DeleteKey(trackingKey);
+                        DeleteQueuedItem(flushType, trackingKey);
 
                         if (trackingKeys.Count == 0) {
                             // Only update if we didn't find a key prior to deleting this key, since the prior key would be a lower valid index.
@@ -388,7 +483,7 @@ namespace mixpanel
             while (deletedCount < batchSize && dataIndex <= maxIndex) {
                 String trackingKey = TrackingKey(flushType, dataIndex);
                 if (PreferencesSource.HasKey(trackingKey)) {
-                    PreferencesSource.DeleteKey(trackingKey);
+                    DeleteQueuedItem(flushType, trackingKey);
                     deletedCount++;
                 }
                 newStartIndex = Math.Min(dataIndex + 1, maxIndex + 1);
@@ -402,6 +497,7 @@ namespace mixpanel
                 // See https://github.com/mixpanel/mixpanel-unity/pull/152 for context
                 // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
                 if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
+                ResetQueuedBytes(flushType);
             }
             else if (newStartIndex != oldStartIndex) {
                 // There are unsent batches, store the index of where to resume searching for next time.
@@ -415,7 +511,7 @@ namespace mixpanel
 
             foreach (string trackingKey in batch.TrackingKeys) {
                 if (PreferencesSource.HasKey(trackingKey)) {
-                    PreferencesSource.DeleteKey(trackingKey);
+                    DeleteQueuedItem(flushType, trackingKey);
                 }
             }
 
@@ -429,6 +525,7 @@ namespace mixpanel
                 // keep scanning sparse, ever-growing PlayerPrefs keys.
                 // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
                 if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
+                ResetQueuedBytes(flushType);
             }
             else if (newStartIndex != oldStartIndex) {
                 TrySetInt(startIndexKey, newStartIndex);

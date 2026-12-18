@@ -24,6 +24,8 @@ namespace mixpanel
         private MonoBehaviour _controller;
         private string _savedTrackUrl;
         private string _savedEngageUrl;
+        private int _savedMaxQueueSize;
+        private int _savedMaxQueueBytes;
 
         [UnitySetUp]
         public IEnumerator SetUp()
@@ -46,6 +48,11 @@ namespace mixpanel
             SdkInternals.TrackUrl = "http://127.0.0.1:9/track/?ip=1";
             SdkInternals.EngageUrl = "http://127.0.0.1:9/engage/?ip=1";
 
+            _savedMaxQueueSize = Config.MaxQueueSize;
+            Config.MaxQueueSize = 0;
+            _savedMaxQueueBytes = Config.MaxQueueBytes;
+            Config.MaxQueueBytes = 0;
+
             _controller = SdkInternals.CreateControllerWithoutFlushLoop();
             yield return null; // let Start() run
         }
@@ -61,6 +68,8 @@ namespace mixpanel
             }
             SdkInternals.TrackUrl = _savedTrackUrl;
             SdkInternals.EngageUrl = _savedEngageUrl;
+            Config.MaxQueueSize = _savedMaxQueueSize;
+            Config.MaxQueueBytes = _savedMaxQueueBytes;
             MixpanelStorage.SetPreferencesSource(new PlayerPreferences());
             ForgetCachedStorage(); // so this test's identity and properties don't leak into real PlayerPrefs
         }
@@ -334,6 +343,186 @@ namespace mixpanel
             yield return null;
         }
 
+        // 13 — a full queue refuses new items and keeps the ones already queued (as Android does).
+        [UnityTest]
+        public IEnumerator Track_WhenQueueIsFull_DropsNewEventsAndKeepsQueuedOnes()
+        {
+            Config.MaxQueueSize = 3;
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] The event queue is full \(3 items\)"));
+            for (int i = 0; i < 5; i++) Mixpanel.Track("E" + i);
+
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Assert.AreEqual(3, batch.Count);
+            StringAssert.Contains("\"E0\"", batch.Payload);
+            StringAssert.Contains("\"E2\"", batch.Payload);
+            StringAssert.DoesNotContain("\"E3\"", batch.Payload);
+
+            // Once a flush delivers the queued items there is room again.
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
+            Mixpanel.Track("AfterFlush");
+            StringAssert.Contains("AfterFlush",
+                MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Payload);
+            yield return null;
+        }
+
+        // 14 — the event and people queues are capped separately; 0 means no limit.
+        [UnityTest]
+        public IEnumerator QueueCap_AppliesPerQueueAndZeroMeansNoLimit()
+        {
+            Config.MaxQueueSize = 2;
+            for (int i = 0; i < 3; i++) Mixpanel.Track("E" + i);
+            Mixpanel.People.Set("plan", "pro");
+            Assert.AreEqual(2, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Count);
+            Assert.AreEqual(1, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.PEOPLE, 50).Count);
+
+            Config.MaxQueueSize = 0;
+            for (int i = 0; i < 5; i++) Mixpanel.Track("More" + i);
+            Assert.AreEqual(7, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Count);
+            yield return null;
+        }
+
+        // 15 — MaxQueueSize -1 (the default in the settings asset) uses the platform default.
+        [UnityTest]
+        public IEnumerator Settings_MaxQueueSize_MinusOneUsesPlatformDefault()
+        {
+            MixpanelSettings settings = ScriptableObject.CreateInstance<MixpanelSettings>();
+            // ApplyToConfig() sets every Config value; put the others back afterwards.
+            string trackUrl = Config.TrackUrl, engageUrl = Config.EngageUrl;
+            bool showDebug = Config.ShowDebug, manualInit = Config.ManualInitialization;
+            float flushInterval = Config.FlushInterval;
+            try
+            {
+                Assert.AreEqual(-1, settings.MaxQueueSize);
+                settings.ApplyToConfig();
+                Assert.AreEqual(Config.DefaultMaxQueueSize, Config.MaxQueueSize);
+                settings.MaxQueueSize = 0;
+                settings.ApplyToConfig();
+                Assert.AreEqual(0, Config.MaxQueueSize);
+                settings.MaxQueueSize = 250;
+                settings.ApplyToConfig();
+                Assert.AreEqual(250, Config.MaxQueueSize);
+
+                Assert.AreEqual(-1, settings.MaxQueueSizeKB);
+                Assert.AreEqual(Config.DefaultMaxQueueBytes, Config.MaxQueueBytes);
+                settings.MaxQueueSizeKB = 100;
+                settings.ApplyToConfig();
+                Assert.AreEqual(100 * 1024, Config.MaxQueueBytes);
+                settings.MaxQueueSizeKB = 0;
+                settings.ApplyToConfig();
+                Assert.AreEqual(0, Config.MaxQueueBytes);
+            }
+            finally
+            {
+                Object.DestroyImmediate(settings);
+                Config.TrackUrl = trackUrl;
+                Config.EngageUrl = engageUrl;
+                Config.ShowDebug = showDebug;
+                Config.ManualInitialization = manualInit;
+                Config.FlushInterval = flushInterval;
+            }
+            yield return null;
+        }
+
+        // 16 — the size budget covers both queues together: large events fill it before the item
+        // cap, new events and people updates are then dropped, and a flush frees the space again.
+        [UnityTest]
+        public IEnumerator QueueBytes_WhenBudgetIsReached_DropsNewItemsUntilAFlushFreesSpace()
+        {
+            Config.MaxQueueBytes = 8 * 1024;
+            string big = new string('x', 1500);
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] The event queue is full \(8 KB\)"));
+            for (int i = 0; i < 20; i++) Mixpanel.Track("Big" + i, "blob", big);
+
+            var events = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Assert.Greater(events.Count, 0);
+            Assert.Less(events.Count, 20, "the budget stopped the queue before all 20 were stored");
+            int stored = MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS);
+            Assert.LessOrEqual(stored, 8 * 1024);
+            Assert.Greater(stored + stored / events.Count, 8 * 1024, "one more event would not have fit");
+
+            Mixpanel.People.Set("blob", new string('y', 3000)); // bigger than the space left
+            Assert.AreEqual(0, MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.PEOPLE, 50).Count,
+                "the budget is shared, so the people update is dropped too");
+
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, events);
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), "counter back to 0 once drained");
+            Mixpanel.Track("AfterFlush", "blob", big);
+            StringAssert.Contains("AfterFlush",
+                MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50).Payload);
+            yield return null;
+        }
+
+        // The WebGL quota counts UTF-8 bytes, so non-ASCII text (here CJK, 3 bytes per char) must
+        // count as bytes, not chars, or the budget lets the queue grow ~3x past it.
+        [UnityTest]
+        public IEnumerator QueueBytes_CountsUtf8BytesForNonAsciiText()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("Item Viewed", "item_name", new string('漢', 1000));
+
+            string payload = _prefs.StoredPayloads.Single(p => p.Contains("Item Viewed"));
+            int expected = "Event0".Length + System.Text.Encoding.UTF8.GetByteCount(payload);
+            Assert.AreEqual(expected, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            Assert.Greater(expected, payload.Length + 1900, "counted as bytes, not chars");
+
+            var batch = MixpanelStorage.DequeueBatchTrackingDataRaw(MixpanelStorage.FlushType.EVENTS, 50);
+            Mixpanel.Track("Second");
+            MixpanelStorage.DeleteBatchTrackingData(MixpanelStorage.FlushType.EVENTS, batch);
+            string second = _prefs.StoredPayloads.Single(p => p.Contains("Second"));
+            Assert.AreEqual("Event1".Length + System.Text.Encoding.UTF8.GetByteCount(second),
+                MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), "the deleted item's bytes come off the counter");
+            yield return null;
+        }
+
+        // 17 — Reset() empties the queues, so the size counter goes back to 0 too.
+        [UnityTest]
+        public IEnumerator QueueBytes_ResetClearsTheCounter()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Mixpanel.People.Set("plan", "pro");
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), 0);
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.PEOPLE), 0);
+
+            Mixpanel.Reset();
+
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.PEOPLE));
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator QueueBytes_CounterIsClearedWhenTheQueueDrainsWithoutALimit()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Assert.Greater(MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS), 0);
+
+            // A later release turns the limit off, then the queue drains. If the limit comes back,
+            // an old counter must not make the empty queue look full.
+            Config.MaxQueueBytes = 0;
+            Mixpanel.Reset();
+
+            Assert.AreEqual(0, MixpanelStorage.QueuedBytes(MixpanelStorage.FlushType.EVENTS));
+            yield return null;
+        }
+
+        [UnityTest]
+        public IEnumerator QueueBytes_UnreadableItemIsStillDeleted()
+        {
+            Config.MaxQueueBytes = 64 * 1024;
+            Mixpanel.Track("A");
+            Assert.IsNotEmpty(_prefs.StoredPayloads);
+
+            // A custom IPreferences that can't read a damaged item must not block its removal.
+            _prefs.Fault = (operation, key) => operation == "GetString" && FaultyPreferences.IsTrackingKey(key);
+            Assert.DoesNotThrow(() => Mixpanel.Reset());
+            _prefs.Fault = (operation, key) => false;
+
+            Assert.IsEmpty(_prefs.StoredPayloads);
+            yield return null;
+        }
+
         /// <summary>
         /// MixpanelStorage caches identity and properties in static fields. Clear them so each
         /// test reads its own IPreferences, and nothing written here reaches real PlayerPrefs.
@@ -342,7 +531,7 @@ namespace mixpanel
         {
             foreach (string name in new[] { "_distinctId", "_superProperties", "_onceProperties", "_timedEvents" })
                 StorageField(name).SetValue(null, null);
-            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved", "_writeFailureLogged" })
+            foreach (string name in new[] { "_distinctIdUnsaved", "_isTrackingUnsaved", "_writeFailureLogged", "_queueFullLogged" })
                 StorageField(name).SetValue(null, false);
         }
 
