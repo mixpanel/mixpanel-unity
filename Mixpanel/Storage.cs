@@ -114,6 +114,65 @@ namespace mixpanel
             PreferencesSource = preferences;
         }
 
+        // Writes can throw (WebGL PlayerPrefs quota, or a custom IPreferences), so they return
+        // false instead of throwing into game code (SDK-347).
+        private static bool TrySetString(string key, string value)
+        {
+            try
+            {
+                PreferencesSource.SetString(key, value);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LogWriteFailure(key, e);
+                return false;
+            }
+        }
+
+        private static bool TrySetInt(string key, int value)
+        {
+            try
+            {
+                PreferencesSource.SetInt(key, value);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LogWriteFailure(key, e);
+                return false;
+            }
+        }
+
+        private static bool TryDeleteKey(string key)
+        {
+            try
+            {
+                PreferencesSource.DeleteKey(key);
+                return true;
+            }
+            catch (Exception e)
+            {
+                LogWriteFailure(key, e);
+                return false;
+            }
+        }
+
+        private static bool _writeFailureLogged;
+
+        // One warning per session (a full store fails every Track); the rest go to the ShowDebug log.
+        private static void LogWriteFailure(string key, Exception e)
+        {
+            string message = "Couldn't write " + key + ": " + e.Message;
+            if (_writeFailureLogged)
+            {
+                Mixpanel.Log(message);
+                return;
+            }
+            _writeFailureLogged = true;
+            Debug.LogWarning("[Mixpanel] " + message);
+        }
+
         #endregion
 
         #region HasMigratedFrom1To2
@@ -123,7 +182,8 @@ namespace mixpanel
         internal static bool HasMigratedFrom1To2
         {
             get => Convert.ToBoolean(PreferencesSource.GetInt(HasMigratedFrom1To2Name, 0));
-            set => PreferencesSource.SetInt(HasMigratedFrom1To2Name, Convert.ToInt32(value));
+            // If this fails the migration just runs again on the next init.
+            set => TrySetInt(HasMigratedFrom1To2Name, Convert.ToInt32(value));
         }
 
         #endregion
@@ -134,12 +194,23 @@ namespace mixpanel
 
         private static string _distinctId;
 
+        // Last write failed: memory is the source of truth until SaveUnsavedValues() succeeds.
+        private static bool _distinctIdUnsaved;
+
+        // "" (from Reset) deletes the key: that works on a full store and loads the same as "".
+        private static bool SaveDistinctId()
+        {
+            return string.IsNullOrEmpty(_distinctId)
+                ? TryDeleteKey(DistinctIdName)
+                : TrySetString(DistinctIdName, _distinctId);
+        }
+
         public static string DistinctId
         {
             get
             {
                 if (!string.IsNullOrEmpty(_distinctId)) return _distinctId;
-                if (PreferencesSource.HasKey(DistinctIdName))
+                if (!_distinctIdUnsaved && PreferencesSource.HasKey(DistinctIdName))
                 {
                     _distinctId = PreferencesSource.GetString(DistinctIdName);
                 }
@@ -151,7 +222,7 @@ namespace mixpanel
             set
             {
                 _distinctId = value;
-                PreferencesSource.SetString(DistinctIdName, _distinctId);
+                _distinctIdUnsaved = !SaveDistinctId();
             }
         }
 
@@ -225,8 +296,11 @@ namespace mixpanel
             int trackingDataId = NextTrackingId(flushType);
             String trackingKey = TrackingKey(flushType, trackingDataId);
             data["id"] = trackingKey;
-            PreferencesSource.SetString(trackingKey, SerializeStored(data));
-            IncreaseTrackingDataID(flushType);
+            string payload = SerializeStored(data);
+            if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType)) return;
+
+            // A write failed: drop the item and clear its slot so the next enqueue starts clean.
+            TryDeleteKey(trackingKey);
         }
 
         internal static int EventAutoIncrementingID()
@@ -249,11 +323,11 @@ namespace mixpanel
             return PreferencesSource.GetInt(PeopleStartIndexName, 0);
         }
 
-        private static void IncreaseTrackingDataID(FlushType flushType)
+        private static bool IncreaseTrackingDataID(FlushType flushType)
         {
             int id = NextTrackingId(flushType);
             id += 1;
-            PreferencesSource.SetInt(TrackingIdKey(flushType), id);
+            return TrySetInt(TrackingIdKey(flushType), id);
         }
 
         internal static StoredBatch DequeueBatchTrackingDataRaw(FlushType flushType, int batchSize)
@@ -326,13 +400,12 @@ namespace mixpanel
                 // For performance reasons, reset the tracking data ID to 0 if all data stored in PlayerPrefs has been deleted.
                 // Otherwise, there can be a large number of string concatenation and PreferencesSource.Haskey calls (in extreme cases, 100K+).
                 // See https://github.com/mixpanel/mixpanel-unity/pull/152 for context
-                string idKey = TrackingIdKey(flushType);
-                PreferencesSource.SetInt(idKey, 0);
-                PreferencesSource.SetInt(startIndexKey, 0);
+                // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
+                if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
                 // There are unsent batches, store the index of where to resume searching for next time.
-                PreferencesSource.SetInt(startIndexKey, newStartIndex);
+                TrySetInt(startIndexKey, newStartIndex);
             }
         }
 
@@ -354,12 +427,21 @@ namespace mixpanel
             if (newStartIndex > maxIndex) {
                 // Reset the ids when the queue drains so future flushes do not
                 // keep scanning sparse, ever-growing PlayerPrefs keys.
-                PreferencesSource.SetInt(TrackingIdKey(flushType), 0);
-                PreferencesSource.SetInt(startIndexKey, 0);
+                // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
+                if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
-                PreferencesSource.SetInt(startIndexKey, newStartIndex);
+                TrySetInt(startIndexKey, newStartIndex);
             }
+
+            SaveUnsavedValues();
+        }
+
+        // Retries identity and opt-out writes that failed, so they survive a restart.
+        internal static void SaveUnsavedValues()
+        {
+            if (_distinctIdUnsaved) _distinctIdUnsaved = !SaveDistinctId();
+            if (_isTrackingUnsaved) _isTrackingUnsaved = !TrySetInt(IsTrackingName, _isTracking ? 1 : 0);
         }
 
         internal static void DeleteAllTrackingData(FlushType flushType)
@@ -375,10 +457,14 @@ namespace mixpanel
 
         private static bool _isTracking;
 
+        // Last write failed: the getter must not re-read the stale stored value.
+        private static bool _isTrackingUnsaved;
+
         public static bool IsTracking
         {
             get
             {
+                if (_isTrackingUnsaved) return _isTracking;
                 if (!PreferencesSource.HasKey(IsTrackingName)) IsTracking = true;
                 else _isTracking = PreferencesSource.GetInt(IsTrackingName) == 1;
                 return _isTracking;
@@ -386,7 +472,7 @@ namespace mixpanel
             set
             {
                 _isTracking = value;
-                PreferencesSource.SetInt(IsTrackingName, _isTracking ? 1 : 0);
+                _isTrackingUnsaved = !TrySetInt(IsTrackingName, _isTracking ? 1 : 0);
             }
         }
 
@@ -413,7 +499,7 @@ namespace mixpanel
             set
             {
                 _onceProperties = value;
-                PreferencesSource.SetString(OncePropertiesName, SerializeStored(_onceProperties));
+                TrySetString(OncePropertiesName, SerializeStored(_onceProperties));
             }
         }
 
@@ -421,7 +507,9 @@ namespace mixpanel
         {
             Value properties = OnceProperties;
             properties.OnRecycle();
-            OnceProperties = properties;
+            // Delete, not write: works on a full store and loads the same as empty.
+            _onceProperties = properties;
+            TryDeleteKey(OncePropertiesName);
         }
 
         #endregion
@@ -447,7 +535,7 @@ namespace mixpanel
             set
             {
                 _superProperties = value;
-                PreferencesSource.SetString(SuperPropertiesName, SerializeStored(_superProperties));
+                TrySetString(SuperPropertiesName, SerializeStored(_superProperties));
             }
         }
 
@@ -455,7 +543,9 @@ namespace mixpanel
         {
             Value properties = SuperProperties;
             properties.OnRecycle();
-            SuperProperties = properties;
+            // Delete, not write: works on a full store and loads the same as empty.
+            _superProperties = properties;
+            TryDeleteKey(SuperPropertiesName);
         }
 
         #endregion
@@ -481,7 +571,7 @@ namespace mixpanel
             set
             {
                 _timedEvents = value;
-                PreferencesSource.SetString(TimedEventsName, SerializeStored(_timedEvents));
+                TrySetString(TimedEventsName, SerializeStored(_timedEvents));
             }
         }
 
@@ -489,7 +579,9 @@ namespace mixpanel
         {
             Value properties = TimedEvents;
             properties.OnRecycle();
-            TimedEvents = properties;
+            // Delete, not write: works on a full store and loads the same as empty.
+            _timedEvents = properties;
+            TryDeleteKey(TimedEventsName);
         }
 
         #endregion

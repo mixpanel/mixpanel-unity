@@ -266,6 +266,9 @@ namespace mixpanel
 
         internal void DoFlush(Action<bool> onFlushComplete = null)
         {
+            // Every flush, not just after a send: after an opt-out the queues stay empty.
+            MixpanelStorage.SaveUnsavedValues();
+
             // Only one flush runs at a time. With the storage layer's drain-and-reset
             // optimization, two overlapping flushes that both dequeue the same
             // start index range could race: flush A drains + resets the counter,
