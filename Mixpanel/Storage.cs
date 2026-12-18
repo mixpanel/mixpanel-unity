@@ -114,22 +114,18 @@ namespace mixpanel
             PreferencesSource = preferences;
         }
 
-        // Storage writes can throw: on WebGL, PlayerPrefs throws PlayerPrefsException once its
-        // ~1 MB quota is full, and a custom IPreferences may throw anything. These helpers log a
-        // warning and return false instead of throwing into the game's Track/Register/Identify
-        // call (SDK-347). A warning, not an error, for the same reason as the flush path: it can
-        // repeat on every call, and crash reporters send each LogError as an error event.
+        // Writes can throw (WebGL PlayerPrefs quota, or a custom IPreferences), so they return
+        // false instead of throwing into game code (SDK-347).
         private static bool TrySetString(string key, string value)
         {
             try
             {
                 PreferencesSource.SetString(key, value);
-                _writeFailureLogged = false;
                 return true;
             }
             catch (Exception e)
             {
-                LogWriteFailure("save", key, e);
+                LogWriteFailure(key, e);
                 return false;
             }
         }
@@ -139,12 +135,11 @@ namespace mixpanel
             try
             {
                 PreferencesSource.SetInt(key, value);
-                _writeFailureLogged = false;
                 return true;
             }
             catch (Exception e)
             {
-                LogWriteFailure("save", key, e);
+                LogWriteFailure(key, e);
                 return false;
             }
         }
@@ -158,26 +153,24 @@ namespace mixpanel
             }
             catch (Exception e)
             {
-                LogWriteFailure("remove", key, e);
+                LogWriteFailure(key, e);
                 return false;
             }
         }
 
-        // True once a failed write has been logged as a warning. While storage stays full every
-        // Track() fails, so later failures only go to the ShowDebug log until a write succeeds.
         private static bool _writeFailureLogged;
 
-        private static void LogWriteFailure(string action, string key, Exception e)
+        // One warning per session (a full store fails every Track); the rest go to the ShowDebug log.
+        private static void LogWriteFailure(string key, Exception e)
         {
-            string message = "Couldn't " + action + " " + key + ": " + e.Message;
+            string message = "Couldn't write " + key + ": " + e.Message;
             if (_writeFailureLogged)
             {
                 Mixpanel.Log(message);
                 return;
             }
             _writeFailureLogged = true;
-            Debug.LogWarning("[Mixpanel] " + message
-                + " (further storage failures are only logged with ShowDebug on, until a write succeeds)");
+            Debug.LogWarning("[Mixpanel] " + message);
         }
 
         #endregion
@@ -189,8 +182,7 @@ namespace mixpanel
         internal static bool HasMigratedFrom1To2
         {
             get => Convert.ToBoolean(PreferencesSource.GetInt(HasMigratedFrom1To2Name, 0));
-            // If this write fails the migration runs again on the next init. That only re-reads
-            // v1 files still on disk, and they are deleted after the first run (best-effort).
+            // If this fails the migration just runs again on the next init.
             set => TrySetInt(HasMigratedFrom1To2Name, Convert.ToInt32(value));
         }
 
@@ -202,14 +194,10 @@ namespace mixpanel
 
         private static string _distinctId;
 
-        // True when the last write of _distinctId failed, so storage still holds an older value.
-        // Memory is then the source of truth for this session; otherwise Reset() (which sets "")
-        // would fall back to the old stored ID instead of generating a new one.
-        // SaveUnsavedValues() retries the write.
+        // Last write failed: memory is the source of truth until SaveUnsavedValues() succeeds.
         private static bool _distinctIdUnsaved;
 
-        // Reset() sets "": delete the key instead of writing it. Deleting frees space, so it
-        // works on a full store, and a missing key loads the same as "" (a new ID is generated).
+        // "" (from Reset) deletes the key: that works on a full store and loads the same as "".
         private static bool SaveDistinctId()
         {
             return string.IsNullOrEmpty(_distinctId)
@@ -311,10 +299,7 @@ namespace mixpanel
             string payload = SerializeStored(data);
             if (TrySetString(trackingKey, payload) && IncreaseTrackingDataID(flushType)) return;
 
-            // A write failed, so the item is dropped (the warning is already logged). Clear the
-            // slot: if the payload was stored but the ID did not advance, the next enqueue would
-            // reuse this key and silently overwrite it. If even the delete fails we are no worse
-            // off than before SDK-347: the slot is past the ID, so flushes skip it until then.
+            // A write failed: drop the item and clear its slot so the next enqueue starts clean.
             TryDeleteKey(trackingKey);
         }
 
@@ -415,9 +400,7 @@ namespace mixpanel
                 // For performance reasons, reset the tracking data ID to 0 if all data stored in PlayerPrefs has been deleted.
                 // Otherwise, there can be a large number of string concatenation and PreferencesSource.Haskey calls (in extreme cases, 100K+).
                 // See https://github.com/mixpanel/mixpanel-unity/pull/152 for context
-                // Reset() and Clear() reach here from game code, so these writes must not throw
-                // when storage is full (SDK-347). Start index first: if only the ID reset then
-                // failed, the queue is still scanned from 0 and nothing is skipped.
+                // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
                 if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
@@ -444,8 +427,7 @@ namespace mixpanel
             if (newStartIndex > maxIndex) {
                 // Reset the ids when the queue drains so future flushes do not
                 // keep scanning sparse, ever-growing PlayerPrefs keys.
-                // Start index first, as in the other overload: if it can't be reset, keep the
-                // ID too, or new events would land below the start index and never be sent.
+                // Start index first: if it can't be reset, keep the ID too, or new events would be skipped.
                 if (TrySetInt(startIndexKey, 0)) TrySetInt(TrackingIdKey(flushType), 0);
             }
             else if (newStartIndex != oldStartIndex) {
@@ -455,11 +437,7 @@ namespace mixpanel
             SaveUnsavedValues();
         }
 
-        /// <summary>
-        /// Saves the identity and opt-out values whose last write failed (full storage), so they
-        /// are not lost on the next launch. Called at the start of every flush, and after a flush
-        /// deletes a sent batch, which frees space.
-        /// </summary>
+        // Retries identity and opt-out writes that failed, so they survive a restart.
         internal static void SaveUnsavedValues()
         {
             if (_distinctIdUnsaved) _distinctIdUnsaved = !SaveDistinctId();
@@ -479,8 +457,7 @@ namespace mixpanel
 
         private static bool _isTracking;
 
-        // True when the last write of _isTracking failed. The getter normally re-reads storage,
-        // so without this a failed OptOutTracking() would read back the stale stored "true".
+        // Last write failed: the getter must not re-read the stale stored value.
         private static bool _isTrackingUnsaved;
 
         public static bool IsTracking
@@ -521,7 +498,7 @@ namespace mixpanel
             }
             set
             {
-                _onceProperties = value; // memory first, so it stays right even if the write fails
+                _onceProperties = value;
                 TrySetString(OncePropertiesName, SerializeStored(_onceProperties));
             }
         }
@@ -530,8 +507,7 @@ namespace mixpanel
         {
             Value properties = OnceProperties;
             properties.OnRecycle();
-            // Delete rather than write the empty value: it frees space on a full store, and a
-            // missing key loads as empty, so a failed write can't bring the old values back.
+            // Delete, not write: works on a full store and loads the same as empty.
             _onceProperties = properties;
             TryDeleteKey(OncePropertiesName);
         }
@@ -558,7 +534,7 @@ namespace mixpanel
             }
             set
             {
-                _superProperties = value; // memory first, so it stays right even if the write fails
+                _superProperties = value;
                 TrySetString(SuperPropertiesName, SerializeStored(_superProperties));
             }
         }
@@ -567,8 +543,7 @@ namespace mixpanel
         {
             Value properties = SuperProperties;
             properties.OnRecycle();
-            // Delete rather than write the empty value: it frees space on a full store, and a
-            // missing key loads as empty, so a failed write can't bring the old values back.
+            // Delete, not write: works on a full store and loads the same as empty.
             _superProperties = properties;
             TryDeleteKey(SuperPropertiesName);
         }
@@ -595,7 +570,7 @@ namespace mixpanel
             }
             set
             {
-                _timedEvents = value; // memory first, so it stays right even if the write fails
+                _timedEvents = value;
                 TrySetString(TimedEventsName, SerializeStored(_timedEvents));
             }
         }
@@ -604,8 +579,7 @@ namespace mixpanel
         {
             Value properties = TimedEvents;
             properties.OnRecycle();
-            // Delete rather than write the empty value: it frees space on a full store, and a
-            // missing key loads as empty, so a failed write can't bring the old values back.
+            // Delete, not write: works on a full store and loads the same as empty.
             _timedEvents = properties;
             TryDeleteKey(TimedEventsName);
         }

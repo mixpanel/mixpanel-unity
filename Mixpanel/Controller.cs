@@ -266,8 +266,7 @@ namespace mixpanel
 
         internal void DoFlush(Action<bool> onFlushComplete = null)
         {
-            // Retry saving identity/opt-out values whose write failed on a full store. Done on every
-            // flush, not only after a batch is sent: after an opt-out the queues are empty and stay so.
+            // Every flush, not just after a send: after an opt-out the queues stay empty.
             MixpanelStorage.SaveUnsavedValues();
 
             // Only one flush runs at a time. With the storage layer's drain-and-reset

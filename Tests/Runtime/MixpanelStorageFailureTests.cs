@@ -74,7 +74,7 @@ namespace mixpanel
             int idBefore = _prefs.GetInt(EventIdKey);
 
             _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
-            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't save Event\d+: .*Simulated storage failure"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't write Event\d+: .*Simulated storage failure"));
             Assert.DoesNotThrow(() => Mixpanel.Track("Dropped"));
 
             Assert.IsFalse(_prefs.HasStored("Dropped"), "nothing stored");
@@ -127,7 +127,7 @@ namespace mixpanel
         public IEnumerator PeopleSet_WhenQueueWriteFails_DoesNotThrow()
         {
             _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
-            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't save People\d+"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't write People\d+"));
 
             Assert.DoesNotThrow(() => Mixpanel.People.Set("plan", "pro"));
 
@@ -145,7 +145,7 @@ namespace mixpanel
             int idBefore = _prefs.GetInt(EventIdKey);
 
             _prefs.Fault = (operation, key) => operation == "SetInt" && key == EventIdKey;
-            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't save EventAutoIncrementingID"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't write EventAutoIncrementingID"));
             Assert.DoesNotThrow(() => Mixpanel.Track("A"));
 
             Assert.IsFalse(_prefs.HasStored("A"), "orphaned payload removed");
@@ -168,7 +168,7 @@ namespace mixpanel
             Assert.AreEqual(1, _prefs.GetInt(IsTrackingKey));
 
             _prefs.Fault = (operation, key) => operation == "SetInt" && key == IsTrackingKey;
-            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't save Mixpanel\.IsTracking"));
+            LogAssert.Expect(LogType.Warning, new Regex(@"\[Mixpanel\] Couldn't write Mixpanel\.IsTracking"));
             Assert.DoesNotThrow(() => MixpanelStorage.IsTracking = false);
 
             Assert.AreEqual(1, _prefs.GetInt(IsTrackingKey), "the write really failed");
@@ -306,27 +306,26 @@ namespace mixpanel
             yield return null;
         }
 
-        // 12 — while storage is full every Track() fails; only the first failure is a warning.
+        // 12 — while storage is full every Track() fails; only the first failure is a warning,
+        // even when smaller writes (here Register) still succeed in between.
         [UnityTest]
-        public IEnumerator Track_WhenWritesKeepFailing_LogsOneWarningUntilAWriteSucceeds()
+        public IEnumerator Track_WhenWritesKeepFailing_LogsOneWarningPerSession()
         {
             int warnings = 0;
             Application.LogCallback count = (message, stack, type) =>
             {
-                if (type == LogType.Warning && message.Contains("Couldn't save")) warnings++;
+                if (type == LogType.Warning && message.Contains("Couldn't write")) warnings++;
             };
             Application.logMessageReceived += count;
             try
             {
                 _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
-                for (int i = 0; i < 5; i++) Mixpanel.Track("Dropped");
+                for (int i = 0; i < 5; i++)
+                {
+                    Mixpanel.Register("level", i);
+                    Mixpanel.Track("Dropped");
+                }
                 Assert.AreEqual(1, warnings);
-
-                _prefs.Fault = (operation, key) => false;
-                Mixpanel.Track("Kept");
-                _prefs.Fault = (operation, key) => operation == "SetString" && FaultyPreferences.IsTrackingKey(key);
-                Mixpanel.Track("DroppedAgain");
-                Assert.AreEqual(2, warnings, "warns again after storage worked in between");
             }
             finally
             {
