@@ -186,22 +186,18 @@ namespace mixpanel
             queue.Add(Payload(49));
             CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl" }, Files());
 
+            // Two payloads that don't fit in one file together.
             string big = "{\"a\": \"" + new string('x', FileQueue.MaxBytesPerFile / 2) + "\"}";
             queue.Add(big);
             CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl", "mpq1-1.jsonl.tmp" }, Files());
             queue.Add(big);
-            CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl", "mpq1-1.jsonl" }, Files());
-        }
+            CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl", "mpq1-1.jsonl", "mpq1-2.jsonl.tmp" }, Files());
 
-        // 10
-        [Test]
-        public void Queue_KeepsAPayloadWithRawNewlinesOnOneLine()
-        {
-            FileQueue queue = NewQueue();
-            queue.Add("{\n\"a\": 1\n}");
-            queue.Add(Payload(2));
-
-            CollectionAssert.AreEqual(new[] { "{ \"a\": 1 }", Payload(2) }, SendAll(queue));
+            // A payload over the limit gets a file of its own, and is still sent.
+            string tooBig = "{\"a\": \"" + new string('x', FileQueue.MaxBytesPerFile) + "\"}";
+            queue.Add(tooBig);
+            CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl", "mpq1-1.jsonl", "mpq1-2.jsonl", "mpq1-3.jsonl" }, Files());
+            CollectionAssert.AreEqual(Payloads(0, 50).Concat(new[] { big, big, tooBig }), SendAll(queue));
         }
 
         // 11

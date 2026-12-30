@@ -114,7 +114,9 @@ namespace mixpanel
         internal bool SaveNow(int timeoutMs)
         {
             bool saved = false;
-            ManualResetEvent done = new ManualResetEvent(false);
+            // Not disposed: the thread may still set it after a timeout, and it holds no native
+            // handle as long as WaitHandle isn't used.
+            ManualResetEventSlim done = new ManualResetEventSlim(false);
             bool queued = Enqueue(() =>
             {
                 try
@@ -126,7 +128,7 @@ namespace mixpanel
                     done.Set();
                 }
             });
-            return queued && done.WaitOne(timeoutMs) && saved;
+            return queued && done.Wait(timeoutMs) && saved;
         }
 
         /// <summary>

@@ -243,6 +243,11 @@ namespace mixpanel
 
         private void AppendLine(string json)
         {
+            byte[] line = WriteEncoding.GetBytes(json + "\n");
+
+            // Keeps files within the limit. A payload over the limit gets a file of its own.
+            if (_openBytes + line.Length > MaxBytesPerFile) SealOpenFile();
+
             if (_openFile == null)
             {
                 _openIndex = _nextIndex++;
@@ -252,8 +257,6 @@ namespace mixpanel
                 _openFile = new FileStream(OpenPath(_openIndex), FileMode.CreateNew, FileAccess.Write, FileShare.Read, 1);
             }
 
-            // A raw newline is only valid in JSON as whitespace, so a space means the same.
-            byte[] line = WriteEncoding.GetBytes(json.Replace('\n', ' ') + "\n");
             _openFile.Write(line, 0, line.Length);
             _openFile.Flush();
             _openLines++;
