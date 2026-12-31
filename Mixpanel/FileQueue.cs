@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.Text;
-using System.Threading;
 
 namespace mixpanel
 {
@@ -19,25 +18,27 @@ namespace mixpanel
     {
         internal const int MaxLinesPerFile = 50;
         internal const int MaxBytesPerFile = 1024 * 1024;
+        internal const int MaxFiles = 100; // up to 5,000 payloads when the files are full
         internal const int MaxPayloadsInMemory = 1000;
 
         private const string FilePrefix = "mpq1-";
         private const string SealedSuffix = ".jsonl";
         private const string OpenSuffix = ".jsonl.tmp";
-        private const int MaxReadAttempts = 3;
-        private const int ReadRetryPauseMs = 50;
         private const int WarningIntervalMs = 60 * 1000;
 
         // Throws on damaged bytes when reading, so the line they're in is skipped.
         private static readonly Encoding ReadEncoding = new UTF8Encoding(false, true);
         private static readonly Encoding WriteEncoding = new UTF8Encoding(false);
 
+        // Changed only by tests.
+        internal int UnopenableFileIntervalMs = 30 * 1000;
+
         private readonly string _folder;
         private readonly Action<string> _warn;
 
         private readonly Queue<string> _unsaved = new Queue<string>();
         private readonly SortedSet<long> _sealed = new SortedSet<long>();
-        // Sent or dropped, but not deleted from disk yet. Never read again.
+        // Sent or dropped, but couldn't be deleted. Never read again. Tried again after the next batch is sent.
         private readonly HashSet<long> _finished = new HashSet<long>();
 
         // False until the folder has been scanned, and again after any write failure.
@@ -52,6 +53,7 @@ namespace mixpanel
 
         private int _droppedCount;
         private Stopwatch _sinceLastWarning;
+        private Stopwatch _sinceUnopenableFile;
 
         internal FileQueue(string folder, Action<string> warn)
         {
@@ -84,52 +86,83 @@ namespace mixpanel
         }
 
         /// <summary>
-        /// Seals the open file and reads the oldest file that can be read. A damaged file is
-        /// deleted and a locked one is left for later, so neither blocks the files after it.
-        /// Returns null when there's nothing to send.
+        /// Reads the oldest file. The batch is null when there's nothing to send, or, if this
+        /// returns false, when some payloads are left that can't be saved or read now.
+        /// Never skips a file that is kept, so payloads are always sent in order.
+        /// The open file is sealed and read only after every older file, so it can fill up first.
         /// </summary>
-        internal FileBatch ReadOldest()
+        internal bool ReadOldest(out FileBatch batch)
         {
-            // Even if this fails, older files can still be sent.
-            SaveAndSeal();
+            batch = null;
+            bool saved = Save(); // even if this fails, the files already saved are older and can be sent
 
-            foreach (long index in new List<long>(_sealed))
+            while (true)
             {
+                if (_sealed.Count == 0)
+                {
+                    if (_openFile == null) return saved;
+                    if (!SaveAndSeal()) return false;
+                    continue;
+                }
+
+                long index = _sealed.Min;
+                bool opened = false;
                 string problem;
                 try
                 {
-                    byte[] data = ReadFile(index);
-                    FileBatch batch = ParseBatch(index, data);
-                    if (batch.Count > 0) return batch;
+                    byte[] data;
+                    using (FileStream file = OpenForReading(index))
+                    {
+                        opened = true;
+                        data = ReadAll(file);
+                    }
+                    FileBatch parsed = ParseBatch(index, data);
+                    if (parsed.Count > 0)
+                    {
+                        batch = parsed;
+                        return true;
+                    }
                     problem = "no valid data in " + data.Length + " bytes";
                 }
                 catch (UnauthorizedAccessException e)
                 {
-                    // Locked by iOS data protection, not damaged.
+                    // Locked by iOS data protection, not damaged. The next flush tries it again.
                     WarnAtMostOncePerMinute("Saved data is locked and can't be read yet: " + e.Message);
-                    continue;
+                    return false;
+                }
+                catch (OutOfMemoryException e)
+                {
+                    WarnAtMostOncePerMinute("Not enough memory to read saved data: " + e.Message);
+                    return false;
                 }
                 catch (Exception e)
                 {
+                    bool missing = e is FileNotFoundException || e is DirectoryNotFoundException;
+                    if (!opened && !missing)
+                    {
+                        DropUnopenableFile(index, e);
+                        return false;
+                    }
                     problem = e.Message;
                 }
                 Finish(index);
                 _warn("Dropped a saved file: " + problem);
             }
-            return null;
         }
 
         /// <summary>
-        /// Deletes a batch after it was sent. Does nothing if it's already gone.
+        /// Deletes a batch after it was sent, and any files that couldn't be deleted earlier.
+        /// Does nothing if it's already gone.
         /// </summary>
         internal void Delete(FileBatch batch)
         {
+            _finished.RemoveWhere(TryDeleteFile);
             Finish(batch.Index);
         }
 
         /// <summary>
         /// Deletes everything, in memory and on disk. Files that can't be deleted now are never
-        /// sent in this session, and deleting them is tried again later.
+        /// sent in this session. Deleting them is tried again after the next batch is sent.
         /// </summary>
         internal void DeleteAll()
         {
@@ -203,11 +236,15 @@ namespace mixpanel
                 else continue;
                 _nextIndex = Math.Max(_nextIndex, index + 1);
             }
+            sealedFiles.RemoveAll(_finished.Contains);
+            leftOpen.RemoveAll(_finished.Contains);
 
             if (_deleteAllPending)
             {
-                _finished.UnionWith(sealedFiles);
-                _finished.UnionWith(leftOpen);
+                foreach (long index in sealedFiles) Finish(index);
+                foreach (long index in leftOpen) Finish(index);
+                sealedFiles.Clear();
+                leftOpen.Clear();
                 _deleteAllPending = false;
             }
 
@@ -215,30 +252,33 @@ namespace mixpanel
             _sealed.UnionWith(sealedFiles);
             foreach (long index in leftOpen)
             {
+                bool empty = false;
                 try
                 {
-                    SealLeftoverFile(index);
+                    empty = !SealLeftoverFile(index);
                 }
                 catch (Exception)
                 {
                     // It can still be read and sent under its open name.
                 }
-                _sealed.Add(index);
+                if (empty) Finish(index);
+                else _sealed.Add(index);
             }
-            _sealed.ExceptWith(_finished);
-            DeleteFinishedFiles();
+            DropFilesOverLimit();
             _ready = true;
         }
 
-        private void SealLeftoverFile(long index)
+        // Returns false if the file is empty.
+        private bool SealLeftoverFile(long index)
         {
             string path = OpenPath(index);
             using (FileStream file = new FileStream(path, FileMode.Open, FileAccess.ReadWrite))
             {
-                if (file.Length == 0) _finished.Add(index);
-                else file.Flush(true); // fsync
+                if (file.Length == 0) return false;
+                file.Flush(true); // fsync
             }
-            if (!_finished.Contains(index)) File.Move(path, SealedPath(index));
+            File.Move(path, SealedPath(index));
+            return true;
         }
 
         private void AppendLine(string json)
@@ -270,6 +310,14 @@ namespace mixpanel
             CloseOpenFile();
             File.Move(OpenPath(_openIndex), SealedPath(_openIndex));
             _sealed.Add(_openIndex);
+            DropFilesOverLimit();
+        }
+
+        private void DropFilesOverLimit()
+        {
+            if (_sealed.Count <= MaxFiles) return;
+            while (_sealed.Count > MaxFiles) Finish(_sealed.Min);
+            WarnAtMostOncePerMinute("More than " + MaxFiles + " files are waiting to be sent. Dropped the oldest.");
         }
 
         private void DiscardPartialLine()
@@ -285,23 +333,40 @@ namespace mixpanel
             }
         }
 
-        private byte[] ReadFile(long index)
+        private FileStream OpenForReading(long index)
         {
             string path = SealedPath(index);
             if (!File.Exists(path)) path = OpenPath(index); // couldn't be renamed
-            for (int attempt = 1; ; attempt++)
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1);
+        }
+
+        private static byte[] ReadAll(FileStream file)
+        {
+            byte[] data = new byte[file.Length];
+            int length = 0;
+            while (length < data.Length)
             {
-                try
-                {
-                    return File.ReadAllBytes(path);
-                }
-                catch (IOException e)
-                {
-                    bool missing = e is FileNotFoundException || e is DirectoryNotFoundException;
-                    if (missing || attempt == MaxReadAttempts) throw;
-                }
-                Thread.Sleep(ReadRetryPauseMs);
+                int read = file.Read(data, length, data.Length - length);
+                if (read == 0) throw new EndOfStreamException();
+                length += read;
             }
+            return data;
+        }
+
+        // The cause is often temporary and affects every file, such as running out of file
+        // handles. The time limit keeps frequent flushes from dropping the whole queue.
+        // A file that can't be deleted either is kept, or the next session could send it after newer ones.
+        private void DropUnopenableFile(long index, Exception error)
+        {
+            bool tooSoon = _sinceUnopenableFile != null && _sinceUnopenableFile.ElapsedMilliseconds < UnopenableFileIntervalMs;
+            if (tooSoon || !TryDeleteFile(index))
+            {
+                WarnAtMostOncePerMinute("Can't open a saved file: " + error.Message);
+                return;
+            }
+            _sinceUnopenableFile = Stopwatch.StartNew();
+            _sealed.Remove(index);
+            _warn("Dropped a saved file that can't be opened: " + error.Message);
         }
 
         // Builds the same request body as the PlayerPrefs queue. Skips damaged lines, and
@@ -341,29 +406,25 @@ namespace mixpanel
         private void Finish(long index)
         {
             _sealed.Remove(index);
-            _finished.Add(index);
-            DeleteFinishedFiles();
+            if (!TryDeleteFile(index)) _finished.Add(index);
         }
 
-        private void DeleteFinishedFiles()
+        private bool TryDeleteFile(long index)
         {
-            _finished.RemoveWhere(index =>
+            try
             {
-                try
-                {
-                    File.Delete(OpenPath(index));
-                    File.Delete(SealedPath(index));
-                    return true;
-                }
-                catch (DirectoryNotFoundException)
-                {
-                    return true;
-                }
-                catch (Exception)
-                {
-                    return false; // tried again on the next delete or scan
-                }
-            });
+                File.Delete(OpenPath(index));
+                File.Delete(SealedPath(index));
+                return true;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
         }
 
         private static bool TryParseIndex(string name, string suffix, out long index)

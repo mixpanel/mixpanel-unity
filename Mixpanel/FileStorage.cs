@@ -70,24 +70,26 @@ namespace mixpanel
 
         /// <summary>
         /// Reads the oldest batch, then calls back on the main thread. The batch is null when
-        /// there's nothing to send. It stays on disk until DeleteBatch.
+        /// there's nothing to send, or, if the bool is false, when some payloads are left that
+        /// can't be saved or read now. A batch stays on disk until DeleteBatch.
         /// </summary>
-        internal void ReadOldestBatch(MixpanelStorage.FlushType flushType, Action<FileBatch> callback)
+        internal void ReadOldestBatch(MixpanelStorage.FlushType flushType, Action<bool, FileBatch> callback)
         {
             bool queued = Enqueue(() =>
             {
+                bool success = false;
                 FileBatch batch = null;
                 try
                 {
-                    batch = QueueFor(flushType).ReadOldest();
+                    success = QueueFor(flushType).ReadOldest(out batch);
                 }
                 finally
                 {
                     // Always call back, so a flush can't get stuck waiting.
-                    _mainThread.Post(_ => callback(batch), null);
+                    _mainThread.Post(_ => callback(success, batch), null);
                 }
             });
-            if (!queued) _mainThread.Post(_ => callback(null), null);
+            if (!queued) _mainThread.Post(_ => callback(false, null), null);
         }
 
         internal void DeleteBatch(MixpanelStorage.FlushType flushType, FileBatch batch)

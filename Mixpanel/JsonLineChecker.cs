@@ -77,9 +77,10 @@ namespace mixpanel
         private static bool ReadSimpleValue(string line, ref int i)
         {
             if (line[i] == '"') return ReadString(line, ref i);
-            // Value writes NaN and Infinity as is. They aren't valid JSON and must be rejected:
-            // the server drops the whole batch if one payload in it can't be parsed.
+            // NaN and Infinity aren't valid JSON, but Value writes them, and the PlayerPrefs queue
+            // sends them too. The server decides what to do with them.
             return ReadWord(line, ref i, "true") || ReadWord(line, ref i, "false") || ReadWord(line, ref i, "null")
+                || ReadWord(line, ref i, "NaN") || ReadWord(line, ref i, "Infinity") || ReadWord(line, ref i, "-Infinity")
                 || ReadNumber(line, ref i);
         }
 

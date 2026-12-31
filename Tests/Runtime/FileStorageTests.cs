@@ -14,7 +14,7 @@ namespace mixpanel
 {
     /// <summary>
     /// Tests for the file-based queue (SDK-774): payloads stay in order and survive a restart,
-    /// and no damaged, locked or undeletable file can stop the queue from saving and sending.
+    /// and no damaged or undeletable file can stop the queue from saving and sending.
     /// Each test uses its own temporary folder. Nothing goes over the network.
     /// </summary>
     public class FileStorageTests
@@ -28,6 +28,7 @@ namespace mixpanel
         private List<string> _warnings;
         private FileStorage _storage;
         private FileBatch _batch;
+        private bool _success;
 
         [SetUp]
         public void SetUp()
@@ -38,6 +39,7 @@ namespace mixpanel
             _warnings = new List<string>();
             _storage = null;
             _batch = null;
+            _success = false;
         }
 
         [TearDown]
@@ -83,6 +85,10 @@ namespace mixpanel
             value["list"] = new List<string> { "a", "b" };
             value["null"] = Value.Null;
             value["empty"] = new Value();
+            // Not valid JSON, but the PlayerPrefs queue sends them too.
+            value["NaN"] = double.NaN;
+            value["infinity"] = double.PositiveInfinity;
+            value["negative infinity"] = double.NegativeInfinity;
 
             Assert.IsTrue(JsonLineChecker.IsValid(value.ToString()));
         }
@@ -100,17 +106,6 @@ namespace mixpanel
         }
 
         // 4
-        [TestCase(double.NaN)]
-        [TestCase(double.PositiveInfinity)]
-        [TestCase(double.NegativeInfinity)]
-        public void LineChecker_RejectsNaNAndInfinity(double number)
-        {
-            Value value = new Value();
-            value["a"] = number;
-            Assert.IsFalse(JsonLineChecker.IsValid(value.ToString()));
-        }
-
-        // 5
         [TestCase("{\"a\":[1:2]}")]
         [TestCase("{\"a\":1,}")]
         [TestCase("{\"a\":[1,]}")]
@@ -131,6 +126,10 @@ namespace mixpanel
         [TestCase("{\"a\":-}")]
         [TestCase("{\"a\":1e}")]
         [TestCase("{\"a\":0x1}")]
+        [TestCase("{\"a\":nan}")]
+        [TestCase("{\"a\":NaNx}")]
+        [TestCase("{\"a\":-NaN}")]
+        [TestCase("{\"a\":Inf}")]
         [TestCase("{\"a\":\"\\x\"}")]
         [TestCase("{\"a\":\"\\u12\"}")]
         [TestCase("{\"a\":\"\t\"}")]
@@ -139,7 +138,7 @@ namespace mixpanel
             Assert.IsFalse(JsonLineChecker.IsValid(line));
         }
 
-        // 6
+        // 5
         [Test]
         public void LineChecker_RejectsAnythingButOneObject()
         {
@@ -152,7 +151,7 @@ namespace mixpanel
             foreach (string line in lines) Assert.IsFalse(JsonLineChecker.IsValid(line), "'" + line + "'");
         }
 
-        // 7
+        // 6
         [Test]
         public void LineChecker_HandlesVeryDeepNesting()
         {
@@ -165,7 +164,7 @@ namespace mixpanel
 
         #region File queue
 
-        // 8
+        // 7
         [Test]
         public void Queue_KeepsOrderAcrossFiles()
         {
@@ -176,7 +175,7 @@ namespace mixpanel
             CollectionAssert.IsEmpty(Files(), "every sent file is deleted");
         }
 
-        // 9
+        // 8
         [Test]
         public void Queue_SealsAFileAt50LinesOr1MB()
         {
@@ -200,7 +199,7 @@ namespace mixpanel
             CollectionAssert.AreEqual(Payloads(0, 50).Concat(new[] { big, big, tooBig }), SendAll(queue));
         }
 
-        // 11
+        // 9
         [Test]
         public void Queue_SendsTheLeftoverFileAfterARestart()
         {
@@ -215,11 +214,45 @@ namespace mixpanel
             CollectionAssert.AreEqual(Payloads(0, 61), SendAll(queue));
         }
 
+        // 10
+        [Test]
+        public void Queue_OpenFileKeepsFillingWhileOlderFilesWait()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 2);
+            queue.Add(Payload(2));
+            for (int i = 0; i < 3; i++) Assert.AreEqual("[" + Payload(0) + "]", ReadOldest(queue).Payload); // uploads fail
+            queue.Add(Payload(3));
+            CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl", "mpq1-1.jsonl", "mpq1-2.jsonl.tmp" }, Files());
+
+            CollectionAssert.AreEqual(Payloads(0, 4), SendAll(queue));
+        }
+
+        // 11
+        [Test]
+        public void Queue_DropsTheOldestFilePast100()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 100);
+            queue.Add(Payload(100));
+            Assert.AreEqual(101, Files().Length, "the open file doesn't count");
+            CollectionAssert.IsEmpty(_warnings);
+
+            AddAsFiles(queue, 101, 2); // the first joins payload 100 in the open file
+            Assert.AreEqual(100, Files().Length);
+            Assert.AreEqual(1, _warnings.Count);
+            CollectionAssert.AreEqual(Payloads(2, 101), SendAll(queue));
+
+            // The same for files left from an earlier session.
+            for (int i = 0; i < 105; i++) WriteFile("mpq1-" + (1000 + i) + ".jsonl", Payload(i) + "\n");
+            CollectionAssert.AreEqual(Payloads(5, 100), SendAll(NewQueue()));
+        }
+
         // 12
         [Test]
         public void Queue_SkipsBadLinesAndSendsTheRest()
         {
-            WriteFile("mpq1-0.jsonl", Payload(0) + "\ngarbage\n{\"a\": NaN}\n\n{\"a\":\n" + Payload(1) + "\n{\"cut");
+            WriteFile("mpq1-0.jsonl", Payload(0) + "\ngarbage\n\n{\"a\":\n" + Payload(1) + "\n{\"cut");
             using (FileStream file = new FileStream(PathOf("mpq1-1.jsonl"), FileMode.Create))
             {
                 byte[] invalidUtf8 = { (byte)'{', (byte)'"', 0xff, (byte)'"', (byte)':', (byte)'1', (byte)'}', (byte)'\n' };
@@ -235,47 +268,108 @@ namespace mixpanel
         [Test]
         public void Queue_DeletesAFileWithOnlyBadLines()
         {
-            WriteFile("mpq1-0.jsonl", "garbage\n{\"a\": NaN}\n");
+            WriteFile("mpq1-0.jsonl", "garbage\n{\"a\":\n");
             WriteFile("mpq1-1.jsonl", "");
             WriteFile("mpq1-2.jsonl", Payload(2) + "\n");
             FileQueue queue = NewQueue();
 
-            Assert.AreEqual("[" + Payload(2) + "]", queue.ReadOldest().Payload);
+            Assert.AreEqual("[" + Payload(2) + "]", ReadOldest(queue).Payload);
             CollectionAssert.AreEqual(new[] { "mpq1-2.jsonl" }, Files(), "bad files are deleted without being sent");
         }
 
         // 14
         [Test]
-        public void Queue_DropsAFileThatCantBeReadAndSendsTheNext()
+        public void Queue_FileThatCantBeOpened_IsDroppedAndTheQueueWaitsForTheNextFlush()
         {
             FileQueue queue = NewQueue();
-            AddAsFiles(queue, 0, 2);
+            AddAsFiles(queue, 0, 5);
+            FileBatch batch;
 
-            // An exclusive lock makes every read fail with an IOException.
-            using (new FileStream(PathOf("mpq1-0.jsonl"), FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            // An exclusive lock makes opening a file fail with an IOException.
+            using (Lock("mpq1-0.jsonl"))
+            using (Lock("mpq1-1.jsonl"))
+            using (Lock("mpq1-2.jsonl"))
             {
-                Assert.AreEqual("[" + Payload(1) + "]", queue.ReadOldest().Payload);
+                Assert.IsFalse(queue.ReadOldest(out batch));
+                Assert.IsNull(batch, "the next file isn't sent in the same flush");
+                CollectionAssert.AreEqual(new[] { "mpq1-1.jsonl", "mpq1-2.jsonl", "mpq1-3.jsonl", "mpq1-4.jsonl" }, Files());
+
+                for (int i = 0; i < 10; i++) Assert.IsFalse(queue.ReadOldest(out batch));
+                Assert.IsNull(batch);
+                Assert.AreEqual(4, Files().Length, "frequent flushes don't drop more files");
+
+                queue.UnopenableFileIntervalMs = 0; // as if 30 seconds passed
+                Assert.IsFalse(queue.ReadOldest(out batch));
+                CollectionAssert.AreEqual(new[] { "mpq1-2.jsonl", "mpq1-3.jsonl", "mpq1-4.jsonl" }, Files());
             }
-            Assert.AreEqual(1, _warnings.Count);
-            CollectionAssert.AreEqual(Payloads(1, 1), SendAll(queue), "the dropped file isn't sent later");
+            CollectionAssert.AreEqual(Payloads(2, 3), SendAll(queue), "a file that can be opened again is sent");
         }
 
         // 15
         [Test]
-        public void Queue_LockedFileDoesntBlockTheNextAndIsSentLater()
+        public void Queue_FileThatCantBeOpenedOrDeleted_IsKeptSoTheOrderNeverChanges()
         {
             FileQueue queue = NewQueue();
-            AddAsFiles(queue, 0, 3);
-            SetPermissions("000", PathOf("mpq1-0.jsonl"));
-
-            CollectionAssert.AreEqual(Payloads(1, 2), SendAll(queue));
-            CollectionAssert.AreEqual(new[] { "mpq1-0.jsonl" }, Files(), "the locked file is kept");
-
-            SetPermissions("600", PathOf("mpq1-0.jsonl"));
-            CollectionAssert.AreEqual(Payloads(0, 1), SendAll(queue));
+            AddAsFiles(queue, 0, 2);
+            FileBatch batch;
+            using (Lock("mpq1-0.jsonl"))
+            {
+                SetPermissions("500", _folder); // files in it can't be deleted
+                for (int i = 0; i < 3; i++) Assert.IsFalse(queue.ReadOldest(out batch));
+                Assert.IsNull(ReadOldest(queue), "the next file isn't sent first");
+                SetPermissions("700", _folder);
+            }
+            CollectionAssert.AreEqual(Payloads(0, 2), SendAll(queue));
         }
 
         // 16
+        [Test]
+        public void Queue_FileThatOpensButCantBeRead_IsDroppedAndTheNextIsSent()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 2);
+            File.Delete(PathOf("mpq1-0.jsonl"));
+            RunTool("/bin/ln", "-s /dev/zero \"" + PathOf("mpq1-0.jsonl") + "\""); // opens, but has no size to read
+
+            CollectionAssert.AreEqual(Payloads(1, 1), SendAll(queue));
+            CollectionAssert.IsEmpty(Files());
+            Assert.AreEqual(1, _warnings.Count);
+        }
+
+        // 17
+        [Test]
+        public void Queue_MissingFileDoesntBlockTheNext()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 4);
+            File.Delete(PathOf("mpq1-0.jsonl"));
+            File.Delete(PathOf("mpq1-1.jsonl"));
+            CollectionAssert.AreEqual(Payloads(2, 2), SendAll(queue));
+        }
+
+        // 18
+        [Test]
+        public void Queue_WaitsForALockedFileSoTheOrderNeverChanges()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 3);
+            queue.Add(Payload(3));
+            SetPermissions("000", PathOf("mpq1-0.jsonl"));
+
+            FileBatch batch;
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.IsFalse(queue.ReadOldest(out batch), "not reported as nothing to send");
+                Assert.IsNull(batch, "later files aren't sent first");
+            }
+            queue.Add(Payload(4));
+            Assert.AreEqual(4, Files().Length, "nothing is deleted, and saving still works");
+
+            SetPermissions("600", PathOf("mpq1-0.jsonl"));
+            CollectionAssert.AreEqual(Payloads(0, 5), SendAll(queue));
+        }
+
+        // 19
         [Test]
         public void Queue_LeftoverFileThatCantBeSealedDoesntBlockSavingOrSending()
         {
@@ -289,7 +383,7 @@ namespace mixpanel
             CollectionAssert.IsEmpty(Files());
         }
 
-        // 17
+        // 20
         [Test]
         public void Queue_WhenSavingFails_KeepsPayloadsInMemoryAndSavesThemInOrder()
         {
@@ -297,7 +391,9 @@ namespace mixpanel
             FileQueue queue = NewQueue();
             queue.Add(Payload(0));
             queue.Add(Payload(1));
-            Assert.IsNull(queue.ReadOldest());
+            FileBatch batch;
+            Assert.IsFalse(queue.ReadOldest(out batch), "not reported as nothing to send");
+            Assert.IsNull(batch);
             Assert.AreEqual(1, _warnings.Count, "warns at most once a minute");
 
             File.Delete(_folder);
@@ -312,7 +408,7 @@ namespace mixpanel
             CollectionAssert.AreEqual(Payloads(3, 2), SendAll(queue));
         }
 
-        // 18
+        // 21
         [Test]
         public void Queue_WhenSavingFails_DropsTheOldestPast1000()
         {
@@ -324,32 +420,34 @@ namespace mixpanel
             CollectionAssert.AreEqual(Payloads(5, 1000), SendAll(queue));
         }
 
-        // 19
+        // 22
         [Test]
-        public void Queue_SentFileThatCantBeDeletedIsntSentAgain()
+        public void Queue_SentFileThatCantBeDeletedIsntSentAgain_AndIsDeletedAfterTheNextBatch()
         {
             FileQueue queue = NewQueue();
             AddAsFiles(queue, 0, 2);
-            FileBatch sent = queue.ReadOldest();
+            FileBatch sent = ReadOldest(queue);
 
             SetPermissions("500", _folder); // files in it can be read, but not deleted
             queue.Delete(sent);
-            FileBatch next = queue.ReadOldest();
+            FileBatch next = ReadOldest(queue);
             SetPermissions("700", _folder);
-
             Assert.AreEqual("[" + Payload(1) + "]", next.Payload);
+
+            queue.Save();
+            Assert.AreEqual(2, Files().Length, "saving doesn't try again");
             queue.Delete(next);
-            CollectionAssert.IsEmpty(Files(), "deleting is tried again");
+            CollectionAssert.IsEmpty(Files());
         }
 
-        // 20
+        // 23
         [Test]
         public void Queue_DeleteAllClearsEverything_AndALateDeleteCantRemoveNewData()
         {
             FileQueue queue = NewQueue();
             AddAsFiles(queue, 0, 2);
             queue.Add(Payload(2));
-            FileBatch inFlight = queue.ReadOldest();
+            FileBatch inFlight = ReadOldest(queue);
 
             queue.DeleteAll();
             CollectionAssert.IsEmpty(Files());
@@ -362,10 +460,10 @@ namespace mixpanel
             queue.Add(Payload(4)); // waits in memory
             queue.DeleteAll();
             File.Delete(_folder);
-            Assert.IsNull(queue.ReadOldest(), "memory is cleared too");
+            Assert.IsNull(ReadOldest(queue), "memory is cleared too");
         }
 
-        // 21
+        // 24
         [Test]
         public void Queue_DeleteAllThatCantDeleteAFileStillNeverSendsIt()
         {
@@ -373,7 +471,7 @@ namespace mixpanel
             AddAsFiles(queue, 0, 2);
             SetPermissions("500", _folder);
             queue.DeleteAll();
-            Assert.IsNull(queue.ReadOldest());
+            Assert.IsNull(ReadOldest(queue));
             SetPermissions("700", _folder);
 
             queue.Add(Payload(2));
@@ -385,15 +483,16 @@ namespace mixpanel
 
         #region Storage thread
 
-        // 22
+        // 25
         [UnityTest]
         public IEnumerator Storage_CallsBackOnTheMainThread_WithNullWhenEmpty()
         {
             NewStorage();
             int callbackThread = -1;
             _batch = new FileBatch(0, "", 0);
-            _storage.ReadOldestBatch(Events, batch =>
+            _storage.ReadOldestBatch(Events, (success, batch) =>
             {
+                _success = success;
                 _batch = batch;
                 callbackThread = Thread.CurrentThread.ManagedThreadId;
             });
@@ -401,9 +500,10 @@ namespace mixpanel
 
             Assert.AreEqual(Thread.CurrentThread.ManagedThreadId, callbackThread);
             Assert.IsNull(_batch);
+            Assert.IsTrue(_success);
         }
 
-        // 23
+        // 26
         [UnityTest]
         public IEnumerator Storage_ReadThenDeleteAll_StillReturnsTheFirstBatchOnly()
         {
@@ -411,7 +511,7 @@ namespace mixpanel
             for (int i = 0; i < 120; i++) _storage.Add(Events, Payload(i));
             FileBatch first = null;
             bool called = false;
-            _storage.ReadOldestBatch(Events, batch =>
+            _storage.ReadOldestBatch(Events, (success, batch) =>
             {
                 first = batch;
                 called = true;
@@ -425,7 +525,7 @@ namespace mixpanel
             Assert.IsNull(_batch);
         }
 
-        // 24
+        // 27
         [UnityTest]
         public IEnumerator Storage_EventsAndPeopleAreSeparate_AndOneFailingDoesntBlockTheOther()
         {
@@ -437,7 +537,9 @@ namespace mixpanel
 
             yield return Read(Events);
             Assert.IsNull(_batch);
+            Assert.IsFalse(_success, "not reported as nothing to send");
             yield return Read(People);
+            Assert.IsTrue(_success);
             Assert.AreEqual("[" + Payload(2) + "]", _batch.Payload);
 
             File.Delete(Path.Combine(_folder, "events"));
@@ -446,7 +548,7 @@ namespace mixpanel
             Assert.AreEqual("[" + Payload(1) + "]", _batch.Payload);
         }
 
-        // 25
+        // 28
         [Test]
         public void Storage_SaveNowSavesEverything_AndGivesUpAtItsTimeLimit()
         {
@@ -468,7 +570,7 @@ namespace mixpanel
             _storage.Add(Events, "garbage");
             for (int i = 0; i < 3; i++)
             {
-                _storage.ReadOldestBatch(Events, batch => { });
+                _storage.ReadOldestBatch(Events, (success, batch) => { });
                 _storage.DeleteBatch(Events, new FileBatch(i, "", 0));
             }
             Assert.IsTrue(blocked.WaitOne(WaitMs), "the thread is blocked");
@@ -478,7 +580,7 @@ namespace mixpanel
             release.Set();
         }
 
-        // 26
+        // 29
         [UnityTest]
         public IEnumerator Storage_StopSaves_AndAReadAfterStopStillCallsBack()
         {
@@ -490,13 +592,14 @@ namespace mixpanel
             _batch = new FileBatch(0, "", 0);
             yield return Read(Events);
             Assert.IsNull(_batch);
+            Assert.IsFalse(_success);
 
             NewStorage();
             yield return Read(Events);
             Assert.AreEqual("[" + Payload(1) + "]", _batch.Payload, "the next session sends it");
         }
 
-        // 27
+        // 30
         [UnityTest]
         public IEnumerator Storage_FailingLogHandlerDoesntStopTheQueue()
         {
@@ -549,12 +652,24 @@ namespace mixpanel
             }
         }
 
+        private static FileBatch ReadOldest(FileQueue queue)
+        {
+            FileBatch batch;
+            queue.ReadOldest(out batch);
+            return batch;
+        }
+
+        private FileStream Lock(string name)
+        {
+            return new FileStream(PathOf(name), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+        }
+
         // Reads and deletes batches until none are left, like a flush where every upload succeeds.
         private static List<string> SendAll(FileQueue queue)
         {
             List<string> payloads = new List<string>();
             FileBatch batch;
-            while ((batch = queue.ReadOldest()) != null)
+            while ((batch = ReadOldest(queue)) != null)
             {
                 string[] lines = batch.Payload.Substring(1, batch.Payload.Length - 2).Split(new[] { ", " }, StringSplitOptions.None);
                 Assert.AreEqual(batch.Count, lines.Length);
@@ -591,22 +706,28 @@ namespace mixpanel
 
         private static void SetPermissions(string mode, string path)
         {
+            if (Environment.UserName == "root") Assert.Ignore("File permissions don't apply to root.");
+            RunTool("/bin/chmod", mode + " \"" + path + "\"");
+        }
+
+        private static void RunTool(string tool, string arguments)
+        {
             bool supported = Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer
                 || Application.platform == RuntimePlatform.LinuxEditor || Application.platform == RuntimePlatform.LinuxPlayer;
-            if (!supported) Assert.Ignore("Needs chmod.");
-            if (Environment.UserName == "root") Assert.Ignore("File permissions don't apply to root.");
-            using (Process chmod = Process.Start("/bin/chmod", mode + " \"" + path + "\""))
+            if (!supported) Assert.Ignore("Needs " + tool + ".");
+            using (Process process = Process.Start(tool, arguments))
             {
-                chmod.WaitForExit();
-                Assert.AreEqual(0, chmod.ExitCode, "chmod failed");
+                process.WaitForExit();
+                Assert.AreEqual(0, process.ExitCode, tool + " failed");
             }
         }
 
         private IEnumerator Read(MixpanelStorage.FlushType flushType)
         {
             bool called = false;
-            _storage.ReadOldestBatch(flushType, batch =>
+            _storage.ReadOldestBatch(flushType, (success, batch) =>
             {
+                _success = success;
                 _batch = batch;
                 called = true;
             });
