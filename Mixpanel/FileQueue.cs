@@ -19,7 +19,7 @@ namespace mixpanel
         internal const int MaxLinesPerFile = 50;
         internal const int MaxBytesPerFile = 1024 * 1024;
         internal const int MaxFiles = 100; // up to 5,000 payloads when the files are full
-        internal const int MaxPayloadsInMemory = 1000;
+        internal const int MaxPayloadsInMemory = 500; // 10% of what the files can hold
 
         private const string FilePrefix = "mpq1-";
         private const string SealedSuffix = ".jsonl";
@@ -38,7 +38,7 @@ namespace mixpanel
 
         private readonly Queue<string> _unsaved = new Queue<string>();
         private readonly SortedSet<long> _sealed = new SortedSet<long>();
-        // Sent or dropped, but couldn't be deleted. Never read again. Tried again after the next batch is sent.
+        // Sent or dropped, but couldn't be deleted. Never read again. Tried again after the next batch is sent, or on DeleteAll.
         private readonly HashSet<long> _finished = new HashSet<long>();
 
         // False until the folder has been scanned, and again after any write failure.
@@ -162,7 +162,8 @@ namespace mixpanel
 
         /// <summary>
         /// Deletes everything, in memory and on disk. Files that can't be deleted now are never
-        /// sent in this session. Deleting them is tried again after the next batch is sent.
+        /// sent in this session. Deleting them is tried again after the next batch is sent, or on
+        /// the next DeleteAll.
         /// </summary>
         internal void DeleteAll()
         {
@@ -241,6 +242,7 @@ namespace mixpanel
 
             if (_deleteAllPending)
             {
+                _finished.RemoveWhere(TryDeleteFile);
                 foreach (long index in sealedFiles) Finish(index);
                 foreach (long index in leftOpen) Finish(index);
                 sealedFiles.Clear();

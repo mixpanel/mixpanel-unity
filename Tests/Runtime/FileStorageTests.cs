@@ -285,7 +285,6 @@ namespace mixpanel
             AddAsFiles(queue, 0, 5);
             FileBatch batch;
 
-            // An exclusive lock makes opening a file fail with an IOException.
             using (Lock("mpq1-0.jsonl"))
             using (Lock("mpq1-1.jsonl"))
             using (Lock("mpq1-2.jsonl"))
@@ -410,14 +409,14 @@ namespace mixpanel
 
         // 21
         [Test]
-        public void Queue_WhenSavingFails_DropsTheOldestPast1000()
+        public void Queue_WhenSavingFails_DropsTheOldestPast500()
         {
             BlockFolder(_folder);
             FileQueue queue = NewQueue();
-            for (int i = 0; i < 1005; i++) queue.Add(Payload(i));
+            for (int i = 0; i < 505; i++) queue.Add(Payload(i));
 
             File.Delete(_folder);
-            CollectionAssert.AreEqual(Payloads(5, 1000), SendAll(queue));
+            CollectionAssert.AreEqual(Payloads(5, 500), SendAll(queue));
         }
 
         // 22
@@ -479,11 +478,27 @@ namespace mixpanel
             CollectionAssert.IsEmpty(Files(), "deleting is tried again");
         }
 
+        // 25
+        [Test]
+        public void Queue_DeleteAllAlsoDeletesFilesAnEarlierDeleteAllCouldnt()
+        {
+            FileQueue queue = NewQueue();
+            AddAsFiles(queue, 0, 2);
+            SetPermissions("500", _folder);
+            queue.DeleteAll();
+            SetPermissions("700", _folder);
+            Assert.AreEqual(2, Files().Length);
+
+            queue.DeleteAll();
+            CollectionAssert.IsEmpty(Files());
+            CollectionAssert.IsEmpty(SendAll(NewQueue()), "nothing comes back after a restart");
+        }
+
         #endregion
 
         #region Storage thread
 
-        // 25
+        // 26
         [UnityTest]
         public IEnumerator Storage_CallsBackOnTheMainThread_WithNullWhenEmpty()
         {
@@ -503,7 +518,7 @@ namespace mixpanel
             Assert.IsTrue(_success);
         }
 
-        // 26
+        // 27
         [UnityTest]
         public IEnumerator Storage_ReadThenDeleteAll_StillReturnsTheFirstBatchOnly()
         {
@@ -525,7 +540,7 @@ namespace mixpanel
             Assert.IsNull(_batch);
         }
 
-        // 27
+        // 28
         [UnityTest]
         public IEnumerator Storage_EventsAndPeopleAreSeparate_AndOneFailingDoesntBlockTheOther()
         {
@@ -548,7 +563,7 @@ namespace mixpanel
             Assert.AreEqual("[" + Payload(1) + "]", _batch.Payload);
         }
 
-        // 28
+        // 29
         [Test]
         public void Storage_SaveNowSavesEverything_AndGivesUpAtItsTimeLimit()
         {
@@ -580,7 +595,7 @@ namespace mixpanel
             release.Set();
         }
 
-        // 29
+        // 30
         [UnityTest]
         public IEnumerator Storage_StopSaves_AndAReadAfterStopStillCallsBack()
         {
@@ -599,7 +614,7 @@ namespace mixpanel
             Assert.AreEqual("[" + Payload(1) + "]", _batch.Payload, "the next session sends it");
         }
 
-        // 30
+        // 31
         [UnityTest]
         public IEnumerator Storage_FailingLogHandlerDoesntStopTheQueue()
         {
@@ -659,8 +674,10 @@ namespace mixpanel
             return batch;
         }
 
+        // Makes opening the file fail with an IOException. Deleting it still works, except on Windows.
         private FileStream Lock(string name)
         {
+            RequireMacOrLinux("Windows can't delete a locked file.");
             return new FileStream(PathOf(name), FileMode.Open, FileAccess.ReadWrite, FileShare.None);
         }
 
@@ -710,11 +727,16 @@ namespace mixpanel
             RunTool("/bin/chmod", mode + " \"" + path + "\"");
         }
 
-        private static void RunTool(string tool, string arguments)
+        private static void RequireMacOrLinux(string reason)
         {
             bool supported = Application.platform == RuntimePlatform.OSXEditor || Application.platform == RuntimePlatform.OSXPlayer
                 || Application.platform == RuntimePlatform.LinuxEditor || Application.platform == RuntimePlatform.LinuxPlayer;
-            if (!supported) Assert.Ignore("Needs " + tool + ".");
+            if (!supported) Assert.Ignore(reason);
+        }
+
+        private static void RunTool(string tool, string arguments)
+        {
+            RequireMacOrLinux("Needs " + tool + ".");
             using (Process process = Process.Start(tool, arguments))
             {
                 process.WaitForExit();
